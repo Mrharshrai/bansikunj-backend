@@ -12,7 +12,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..models.payment import PaymentStatus
+from ..models.payment import PaymentStatus, RefundStatus
 from .order import OrderOut
 
 
@@ -73,8 +73,37 @@ class PaymentOut(BaseModel):
     paid_at: datetime | None = None
     failed_at: datetime | None = None
     refunded_at: datetime | None = None
+    #: Cumulative amount refunded against this payment.
+    refund_amount: Decimal = Decimal("0.00")
     created_at: datetime
     updated_at: datetime
+
+
+class PaymentRefundOut(BaseModel):
+    """One durable refund record against a payment."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    payment_id: uuid.UUID
+    provider_refund_id: str | None = None
+    amount: Decimal
+    status: RefundStatus
+    reason: str | None = None
+    note: str | None = None
+    idempotency_key: str | None = None
+    actor_id: uuid.UUID | None = None
+    failure_reason: str | None = None
+    processed_at: datetime | None = None
+    created_at: datetime
+
+
+class PaymentDetailOut(BaseModel):
+    """A payment, its order and its full refund history (admin)."""
+
+    payment: PaymentOut
+    order: OrderOut | None = None
+    refunds: list[PaymentRefundOut] = Field(default_factory=list)
 
 
 class PaymentResult(BaseModel):
@@ -92,13 +121,42 @@ class WebhookAck(BaseModel):
     status: PaymentStatus | None = None
 
 
+class RefundRequestIn(BaseModel):
+    """A refund request. ``amount`` is optional for a partial refund."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+    note: str | None = Field(default=None, max_length=500)
+    #: Replaying a request with the same key returns the first refund instead of
+    #: issuing a second transfer.
+    idempotency_key: str | None = Field(default=None, max_length=100)
+
+
+class PaymentPage(BaseModel):
+    payments: list[PaymentOut] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    limit: int = 20
+    pages: int = 0
+
+    @classmethod
+    def build(
+        cls, payments: list[PaymentOut], *, total: int, page: int, limit: int
+    ) -> "PaymentPage":
+        pages = (total + limit - 1) // limit if limit else 0
+        return cls(payments=payments, total=total, page=page, limit=limit, pages=pages)
+
+
 def to_paise(amount: Decimal) -> int:
     """Convert rupees to the integer paise Razorpay expects, without floats."""
     return int((amount * 100).to_integral_value())
 
 
 __all__ = [
+    "PaymentDetailOut",
     "PaymentOut",
+    "PaymentRefundOut",
     "PaymentResult",
     "PaymentVerifyIn",
     "RazorpayOrderOut",

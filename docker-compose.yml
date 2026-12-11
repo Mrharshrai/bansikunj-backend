@@ -1,5 +1,6 @@
-# ---------------------------------------------------------------------------
-# Bansikunj - backend + PostgreSQL
+﻿# ---------------------------------------------------------------------------
+# Bansikunj - backend + PostgreSQL (backend-only compose)
+# Prefer the root docker-compose.yml to run frontend + backend together.
 #   docker compose up --build
 # ---------------------------------------------------------------------------
 
@@ -45,9 +46,16 @@ services:
       # Inside the compose network the DB is reachable by service name.
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"
+      # Keep DB credentials aligned with the db service (env_file may contain a
+      # different local password; environment overrides env_file).
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-bansikunj}
       # Force the discrete POSTGRES_* settings; a host DATABASE_URL would point
       # at localhost and is not reachable from inside this container.
       DATABASE_URL: ""
+      # Writable path for local media uploads (container runs as non-root).
+      UPLOAD_DIR: /tmp/uploads
     # Apply the migrations before starting the API. This is the Compose
     # equivalent of a pre-deploy command.
     command:

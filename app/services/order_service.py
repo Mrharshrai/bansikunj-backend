@@ -19,13 +19,17 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import Settings, get_settings
 from ..core.exceptions import ConflictError, NotFoundError, ValidationError
 from ..core.logging import get_logger
+from ..models.coupon import Coupon
+from ..models.inventory_movement import InventoryMovementType, InventoryReason
 from ..models.order import (
     ALLOWED_TRANSITIONS,
     CANCELLABLE_STATUSES,
@@ -39,61 +43,20 @@ from ..models.payment import PaymentStatus
 from ..models.product import Product
 from ..models.user import User
 from ..repositories.cart_repository import CartRepository
+from ..repositories.coupon_repository import CouponRepository
+from ..repositories.inventory_repository import InventoryRepository
 from ..repositories.order_repository import OrderRepository
+from ..repositories.payment_repository import PaymentRepository
+from ..repositories.user_repository import UserRepository
 from ..schemas.order import OrderCreate
+from ..services.pricing_service import (
+    CouponDiscountResult,
+    OrderTotals,
+    PricingService,
+    compute_totals,
+)
 
 logger = get_logger(__name__)
-
-
-@dataclass(frozen=True)
-class OrderTotals:
-    """The computed money on an order.
-
-    A frozen dataclass rather than a dict so the arithmetic can be unit-tested
-    without a database, and so nothing downstream can mutate a total that has
-    already been checked against the database constraints.
-    """
-
-    subtotal: Decimal
-    delivery_charge: Decimal
-    discount: Decimal
-    total: Decimal
-    free_delivery_applied: bool
-
-
-def compute_totals(
-    subtotal: Decimal,
-    *,
-    delivery_charge: Decimal,
-    free_delivery_threshold: Decimal,
-    discount: Decimal = Decimal("0.00"),
-) -> OrderTotals:
-    """Turn a subtotal into the four numbers an order is stored with.
-
-    Delivery is free at or above ``free_delivery_threshold``. A threshold of
-    zero means "never free" (every order pays the charge), which is the escape
-    hatch for turning the promotion off without a code change.
-
-    The arithmetic is ``Decimal`` throughout. Prices are ``NUMERIC(12,2)`` in
-    the database, and float money would eventually produce a total that differs
-    from the sum of its own line totals.
-    """
-    subtotal = subtotal.quantize(Decimal("0.01"))
-    qualifies = free_delivery_threshold > 0 and subtotal >= free_delivery_threshold
-    charge = Decimal("0.00") if qualifies else delivery_charge.quantize(Decimal("0.01"))
-    total = subtotal + charge - discount
-    if total < 0:
-        # A discount larger than the order would otherwise persist a negative
-        # total, which the `total >= 0` constraint would reject with an opaque
-        # database error. Clamp here so the failure is legible.
-        total = Decimal("0.00")
-    return OrderTotals(
-        subtotal=subtotal,
-        delivery_charge=charge,
-        discount=discount,
-        total=total.quantize(Decimal("0.01")),
-        free_delivery_applied=qualifies,
-    )
 
 
 @dataclass(frozen=True)
@@ -103,10 +66,21 @@ class _RequestedLine:
 
 
 class OrderService:
-    def __init__(self, session: AsyncSession, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        settings: Settings | None = None,
+        coupon_repository: CouponRepository | None = None,
+        pricing_service: PricingService | None = None,
+    ) -> None:
         self.session = session
         self.orders = OrderRepository(session)
         self.carts = CartRepository(session)
+        self.inventory = InventoryRepository(session)
+        self.coupons = coupon_repository or CouponRepository(session)
+        self.pricing = pricing_service or PricingService(
+            session, coupon_repository=self.coupons, settings=settings
+        )
         self.settings = settings or get_settings()
 
     # -------------------------------------------------------------------- read
@@ -118,12 +92,92 @@ class OrderService:
         return rows, total
 
     async def list_all(
-        self, *, status: OrderStatus | None = None, page: int = 1, limit: int = 20
+        self,
+        *,
+        status: OrderStatus | None = None,
+        payment_status: PaymentStatus | None = None,
+        payment_method: PaymentMethod | None = None,
+        q: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        page: int = 1,
+        limit: int = 20,
     ) -> tuple[list[Order], int]:
-        """All orders for administrative views."""
-        total = await self.orders.count_all(status=status)
-        rows = await self.orders.list_all(status=status, limit=limit, offset=(page - 1) * limit)
+        filters = {
+            "status": status,
+            "payment_status": payment_status,
+            "payment_method": payment_method,
+            "q": q,
+            "date_from": date_from,
+            "date_to": date_to,
+        }
+        total = await self.orders.count_all(**filters)
+        rows = await self.orders.list_all(
+            **filters, limit=limit, offset=(page - 1) * limit
+        )
         return rows, total
+
+    async def stats(self) -> dict[str, object]:
+        status_rows = await self.session.execute(
+            select(Order.status, func.count(), func.coalesce(func.sum(Order.total), 0))
+            .group_by(Order.status)
+        )
+        payment_rows = await self.session.execute(
+            select(Order.payment_status, func.count(), func.coalesce(func.sum(Order.total), 0))
+            .group_by(Order.payment_status)
+        )
+        method_rows = await self.session.execute(
+            select(Order.payment_method, func.count()).group_by(Order.payment_method)
+        )
+        total_orders_row = await self.session.execute(select(func.count()).select_from(Order))
+        active_revenue_row = await self.session.execute(
+            select(func.coalesce(func.sum(Order.total), 0)).where(
+                Order.status != OrderStatus.CANCELLED,
+                Order.payment_status != PaymentStatus.REFUNDED,
+            )
+        )
+        paid_revenue_row = await self.session.execute(
+            select(func.coalesce(func.sum(Order.total), 0)).where(
+                Order.payment_status.in_([PaymentStatus.PAID, PaymentStatus.REFUNDED])
+            )
+        )
+        status_counts: dict[str, int] = {}
+        payment_status_counts: dict[str, int] = {}
+        payment_method_counts: dict[str, int] = {}
+        for status_value, count, _revenue in status_rows.all():
+            status_counts[status_value.value] = int(count)
+        for payment_value, count, _revenue in payment_rows.all():
+            payment_status_counts[payment_value.value] = int(count)
+        for method_value, count in method_rows.all():
+            payment_method_counts[method_value.value] = int(count)
+        total_revenue = Decimal(str(active_revenue_row.scalar_one()))
+        paid_revenue = Decimal(str(paid_revenue_row.scalar_one()))
+        return {
+            "total_orders": int(total_orders_row.scalar_one()),
+            "status_counts": status_counts,
+            "payment_status_counts": payment_status_counts,
+            "payment_method_counts": payment_method_counts,
+            "total_revenue": total_revenue.quantize(Decimal("0.01")),
+            "paid_revenue": paid_revenue.quantize(Decimal("0.01")),
+            "outstanding_revenue": (total_revenue - paid_revenue).quantize(Decimal("0.01")),
+            "pending_orders": status_counts.get(OrderStatus.PENDING.value, 0),
+            "cancelled_orders": status_counts.get(OrderStatus.CANCELLED.value, 0),
+        }
+
+    async def admin_detail(
+        self, order_id: uuid.UUID
+    ) -> tuple[Order, list, object | None, object | None]:
+        order = await self.get_any(order_id)
+        history = await self.orders.status_history(order_id)
+        payment = await PaymentRepository(self.session).get_by_order_id(order_id)
+        user = await UserRepository(self.session).get_by_id(order.user_id)
+        return order, history, payment, user
+
+    async def allowed_transitions(self, order: Order) -> list[OrderStatus]:
+        return sorted(
+            ALLOWED_TRANSITIONS.get(order.status, frozenset()),
+            key=lambda status: status.value,
+        )
 
     async def get(self, user_id: uuid.UUID, order_id: uuid.UUID) -> Order:
         """One of the caller's own orders.
@@ -158,11 +212,32 @@ class OrderService:
         products = await self._lock_purchasable_products(lines)
         priced = self._price_lines(lines, products)
 
-        subtotal = sum((line.unit_price * line.quantity for line in priced), Decimal("0.00"))
+        #: (product_id, category_id, line_total) per line -- category_id is a
+        #: column on the locked product row, so no relationship needs loading.
+        priced_lines = [
+            (
+                line.product_id,
+                products[line.product_id].category_id,
+                line.unit_price * line.quantity,
+            )
+            for line in priced
+        ]
+
+        subtotal = sum((line_total for _p, _c, line_total in priced_lines), Decimal("0.00"))
+
+        #: Never trust a client-supplied discount or total. The coupon is
+        #: validated under a row lock and the discount is computed here.
+        discount_result: CouponDiscountResult = await self.pricing.order_totals(
+            subtotal=subtotal,
+            lines=priced_lines,
+            coupon_code=payload.coupon_code,
+            user=user,
+        )
         totals = compute_totals(
             subtotal,
             delivery_charge=self.settings.DELIVERY_CHARGE,
             free_delivery_threshold=self.settings.FREE_DELIVERY_THRESHOLD,
+            discount=discount_result.discount_amount,
         )
 
         order = Order(
@@ -183,11 +258,18 @@ class OrderService:
             state=payload.address.state,
             pincode=payload.address.pincode,
             country=payload.address.country,
+            coupon_id=discount_result.coupon.id if discount_result.coupon is not None else None,
+            coupon_code=(
+                payload.coupon_code.strip().upper()
+                if discount_result.applied and payload.coupon_code
+                else None
+            ),
             subtotal=totals.subtotal,
             delivery_charge=totals.delivery_charge,
             discount=totals.discount,
             total=totals.total,
         )
+        stock_changes: list[tuple[Product, int, int]] = []
         for line in priced:
             order.items.append(
                 OrderItem(
@@ -200,7 +282,10 @@ class OrderService:
                     line_total=(line.unit_price * line.quantity),
                 )
             )
-            products[line.product_id].stock_quantity -= line.quantity
+            product = products[line.product_id]
+            previous = product.stock_quantity
+            product.stock_quantity -= line.quantity
+            stock_changes.append((product, previous, line.quantity))
 
         await self.orders.create(order)
         await self.orders.record_status(
@@ -209,6 +294,24 @@ class OrderService:
             changed_by=user.id,
             note="Order placed",
         )
+        if discount_result.applied and discount_result.coupon is not None:
+            await self.coupons.record_usage(
+                coupon_id=discount_result.coupon.id,
+                user_id=user.id,
+                order_id=order.id,
+                discount_amount=discount_result.discount_amount,
+            )
+        for product, previous, quantity in stock_changes:
+            await self.inventory.record(
+                product=product,
+                movement_type=InventoryMovementType.SALE,
+                reason=InventoryReason.SALE,
+                previous_quantity=previous,
+                new_quantity=previous - quantity,
+                performed_by=user,
+                reference_type="order",
+                reference_id=str(order.id),
+            )
         await self._consume_cart_lines(user.id, [line.product_id for line in priced])
 
         logger.info(
@@ -224,7 +327,11 @@ class OrderService:
         return await self.orders.reload(order)
 
     async def cancel(
-        self, user: User | uuid.UUID, order_id: uuid.UUID
+        self,
+        user: User | uuid.UUID,
+        order_id: uuid.UUID,
+        *,
+        note: str | None = None,
     ) -> Order:
         """Cancel one of the caller's orders and return its stock.
 
@@ -237,7 +344,9 @@ class OrderService:
         after the provider has accepted the refund.
         """
         user_id = user.id if isinstance(user, User) else user
-        order = await self.get(user_id, order_id)
+        order = await self.orders.get_by_id(user_id, order_id, for_update=True)
+        if order is None:
+            raise NotFoundError("Order not found", error_code="order_not_found")
         if order.payment_status is PaymentStatus.PAID:
             raise ConflictError(
                 "A paid order must be refunded before it can be cancelled",
@@ -252,11 +361,18 @@ class OrderService:
         self.assert_transition(order.status, OrderStatus.CANCELLED)
 
         if order.status in STOCK_HELD_STATUSES:
-            await self._release_stock(order)
+            await self._release_stock(
+                order,
+                performed_by=user if isinstance(user, User) else None,
+                performed_by_id=user_id,
+            )
 
         previous = order.status
         await self.orders.set_status(
-            order, OrderStatus.CANCELLED, changed_by=user_id, note="Cancelled by customer"
+            order,
+            OrderStatus.CANCELLED,
+            changed_by=user_id,
+            note=note or "Cancelled by customer",
         )
         logger.info(
             "order.cancelled",
@@ -265,6 +381,34 @@ class OrderService:
             previous_status=previous.value,
         )
         return await self.orders.reload(order)
+
+    async def confirm_delivery(
+        self, user_id: uuid.UUID, order_id: uuid.UUID
+    ) -> Order:
+        """Let a customer confirm that the order arrived.
+
+        This is the trigger for verified-buyer reviews, so it is scoped to the
+        owner and only accepted once fulfilment has reached ``confirmed``.
+        Confirming an already-delivered order is a no-op so a double-click is
+        harmless rather than a 409.
+        """
+        order = await self.orders.get_by_id(user_id, order_id, for_update=True)
+        if order is None:
+            raise NotFoundError("Order not found", error_code="order_not_found")
+        if order.status is OrderStatus.DELIVERED:
+            return order
+        if order.status is OrderStatus.CANCELLED:
+            raise ConflictError(
+                "A cancelled order cannot be marked as delivered",
+                error_code="order_not_deliverable",
+                details={"status": order.status.value},
+            )
+        return await self.advance(
+            order,
+            OrderStatus.DELIVERED,
+            changed_by=user_id,
+            note="Delivery confirmed by customer",
+        )
 
     async def advance(
         self,
@@ -285,7 +429,7 @@ class OrderService:
         previous = order.status
 
         if target is OrderStatus.CANCELLED and previous in STOCK_HELD_STATUSES:
-            await self._release_stock(order)
+            await self._release_stock(order, performed_by_id=changed_by)
 
         await self.orders.set_status(order, target, changed_by=changed_by, note=note)
         logger.info(
@@ -300,7 +444,9 @@ class OrderService:
         self, order_id: uuid.UUID, target: OrderStatus, *, changed_by: uuid.UUID, note: str | None = None
     ) -> Order:
         """Administrative status transition for any order."""
-        order = await self.get_any(order_id)
+        order = await self.orders.get_any_by_id(order_id, for_update=True)
+        if order is None:
+            raise NotFoundError("Order not found", error_code="order_not_found")
         if target is OrderStatus.CANCELLED and order.payment_status is PaymentStatus.PAID:
             raise ConflictError(
                 "A paid order must be refunded before it can be cancelled",
@@ -422,13 +568,40 @@ class OrderService:
             )
         return priced
 
-    async def _release_stock(self, order: Order) -> None:
-        """Return the ordered quantities to the catalogue, exactly once."""
+    async def _release_stock(
+        self,
+        order: Order,
+        *,
+        performed_by: User | None = None,
+        performed_by_id: uuid.UUID | None = None,
+    ) -> None:
+        """Return the ordered quantities to the catalogue, exactly once.
+
+        Adjacent to the quantity change, each restored line writes a
+        ``cancellation`` ledger row. The caller has already established that the
+        order was holding stock, so this method cannot run twice for one order.
+        """
         products = await self.orders.lock_products([item.product_id for item in order.items])
+        actor = performed_by
+        if actor is None and performed_by_id is not None:
+            actor = await UserRepository(self.session).get_by_id(performed_by_id)
         for item in order.items:
             product = products.get(item.product_id)
             if product is not None:
+                previous = product.stock_quantity
                 product.stock_quantity += item.quantity
+                await self.inventory.record(
+                    product=product,
+                    movement_type=InventoryMovementType.CANCELLATION,
+                    reason=InventoryReason.CANCELLATION,
+                    previous_quantity=previous,
+                    new_quantity=previous + item.quantity,
+                    performed_by=actor,
+                    performed_by_id=performed_by_id,
+                    note=f"Order {order.id} cancelled",
+                    reference_type="order",
+                    reference_id=str(order.id),
+                )
         await self.session.flush()
 
     async def _consume_cart_lines(

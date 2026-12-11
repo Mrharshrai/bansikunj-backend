@@ -86,6 +86,7 @@ class OrderCreate(BaseModel):
     phone: str = Field(pattern=PHONE_PATTERN)
     address: ShippingAddressIn
     payment_method: PaymentMethod
+    coupon_code: str | None = Field(default=None, max_length=50)
     items: list[OrderItemIn] | None = None
 
     @field_validator("name")
@@ -95,6 +96,14 @@ class OrderCreate(BaseModel):
         if len(value) < 2:
             raise ValueError("Name must be at least 2 characters")
         return value
+
+    @field_validator("coupon_code")
+    @classmethod
+    def _coupon_code(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalised = value.strip().upper()
+        return normalised or None
 
     @model_validator(mode="after")
     def _distinct_products(self) -> "OrderCreate":
@@ -196,6 +205,7 @@ class OrderOut(BaseModel):
     address: str
     shipping_address: ShippingAddressOut
 
+    coupon_code: str | None = None
     items: list[OrderItemOut] = Field(default_factory=list)
     line_count: int = 0
     item_count: int = 0
@@ -242,6 +252,7 @@ class OrderOut(BaseModel):
             customer_phone=order.customer_phone,
             address=order.address_display,
             shipping_address=ShippingAddressOut.from_entity(order),
+            coupon_code=order.coupon_code,
             items=items,
             line_count=len(items),
             item_count=sum(item.quantity for item in items),

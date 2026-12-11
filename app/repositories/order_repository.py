@@ -14,8 +14,9 @@ Two things live here that the rest of the codebase should not have to think abou
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import String, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -101,10 +102,14 @@ class OrderRepository:
 
     # ------------------------------------------------------------------- read
     async def get_by_id(
-        self, user_id: uuid.UUID | str, order_id: uuid.UUID | str
+        self,
+        user_id: uuid.UUID | str,
+        order_id: uuid.UUID | str,
+        *,
+        for_update: bool = False,
     ) -> Order | None:
         """Fetch one order **scoped to its owner**, fully loaded."""
-        result = await self.session.execute(
+        stmt = (
             select(Order)
             .options(*_item_options())
             .where(
@@ -112,17 +117,25 @@ class OrderRepository:
                 Order.user_id == self._as_uuid(user_id),
             )
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
-    async def get_any_by_id(self, order_id: uuid.UUID | str) -> Order | None:
+    async def get_any_by_id(
+        self, order_id: uuid.UUID | str, *, for_update: bool = False
+    ) -> Order | None:
         """Fetch one order with no owner filter.
 
         For administrative reads only. Customer-facing handlers must use
         :meth:`get_by_id`, which scopes to the caller.
         """
-        result = await self.session.execute(
-            select(Order).options(*_item_options()).where(Order.id == self._as_uuid(order_id))
+        stmt = select(Order).options(*_item_options()).where(
+            Order.id == self._as_uuid(order_id)
         )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def list_for_user(
@@ -149,23 +162,85 @@ class OrderRepository:
         self,
         *,
         status: OrderStatus | None = None,
+        payment_status=None,
+        payment_method=None,
+        q: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> list[Order]:
         """All orders, newest first. Administrative reads only."""
-        stmt = select(Order).options(*_item_options())
-        if status is not None:
-            stmt = stmt.where(Order.status == status)
+        stmt = self._with_admin_filters(
+            select(Order).options(*_item_options()),
+            status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
+            q=q,
+            date_from=date_from,
+            date_to=date_to,
+        )
         stmt = stmt.order_by(Order.created_at.desc(), Order.id.desc()).limit(limit).offset(offset)
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
-    async def count_all(self, *, status: OrderStatus | None = None) -> int:
-        stmt = select(func.count()).select_from(Order)
-        if status is not None:
-            stmt = stmt.where(Order.status == status)
+    async def count_all(
+        self,
+        *,
+        status: OrderStatus | None = None,
+        payment_status=None,
+        payment_method=None,
+        q: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> int:
+        stmt = self._with_admin_filters(
+            select(func.count()).select_from(Order),
+            status=status,
+            payment_status=payment_status,
+            payment_method=payment_method,
+            q=q,
+            date_from=date_from,
+            date_to=date_to,
+        )
         result = await self.session.execute(stmt)
         return int(result.scalar_one())
+
+    @staticmethod
+    def _with_admin_filters(
+        stmt,
+        *,
+        status: OrderStatus | None,
+        payment_status,
+        payment_method,
+        q: str | None,
+        date_from: datetime | None,
+        date_to: datetime | None,
+    ):
+        if status is not None:
+            stmt = stmt.where(Order.status == status)
+        if payment_status is not None:
+            stmt = stmt.where(Order.payment_status == payment_status)
+        if payment_method is not None:
+            stmt = stmt.where(Order.payment_method == payment_method)
+        if date_from is not None:
+            stmt = stmt.where(Order.created_at >= date_from)
+        if date_to is not None:
+            stmt = stmt.where(Order.created_at <= date_to)
+        if q:
+            pattern = f"%{q.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    Order.id.cast(String).ilike(pattern),
+                    Order.customer_name.ilike(pattern),
+                    Order.customer_email.ilike(pattern),
+                    Order.customer_phone.ilike(pattern),
+                    Order.address_line1.ilike(pattern),
+                    Order.city.ilike(pattern),
+                    Order.items.any(OrderItem.product_name.ilike(pattern)),
+                )
+            )
+        return stmt
 
     async def status_history(self, order_id: uuid.UUID | str) -> list[OrderStatusHistory]:
         result = await self.session.execute(

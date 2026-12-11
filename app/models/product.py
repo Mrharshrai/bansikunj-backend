@@ -42,6 +42,14 @@ class Product(Base):
     ``rating`` and ``review_count`` are denormalised aggregates kept up to date
     by the reviews phase; they exist here so the catalogue can be rendered before
     any review exists.
+
+    ``sku`` is the human stock-keeping code and is unique when present. It is
+    nullable because the legacy catalogue predates it. The unique index (rather
+    than a column-level ``unique=True``) lets Postgres keep allowing several
+    products without a SKU, since ``NULL`` values are not considered equal.
+
+    ``display_order`` gives admins a manual shelf order. The public listing keeps
+    its own default sort; "manual" is opt-in and chiefly used by the admin grid.
     """
 
     __tablename__ = "products"
@@ -58,11 +66,15 @@ class Product(Base):
         Index("ix_products_category_id", "category_id"),
         Index("ix_products_is_active", "is_active"),
         Index("ix_products_is_best_seller", "is_best_seller"),
+        Index("ix_products_is_featured", "is_featured"),
+        Index("ix_products_display_order", "display_order"),
         Index("ix_products_price", "price"),
         # Supports the default catalogue ordering (newest first) for active rows.
         Index("ix_products_active_created_at", "is_active", "created_at"),
         # GIN is what makes `tags @> ARRAY[...]` and `tags ?| ARRAY[...]` fast.
         Index("ix_products_tags", "tags", postgresql_using="gin"),
+        # Unique only where a SKU is actually set (NULLs are distinct in Postgres).
+        Index("uq_products_sku", "sku", unique=True),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -77,6 +89,7 @@ class Product(Base):
 
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     slug: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
+    sku: Mapped[str | None] = mapped_column(String(64), nullable=True)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     weight: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
@@ -97,6 +110,12 @@ class Product(Base):
     is_best_seller: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    is_featured: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    display_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     rating: Mapped[Decimal | None] = mapped_column(Numeric(2, 1), nullable=True)
     review_count: Mapped[int] = mapped_column(
@@ -114,6 +133,12 @@ class Product(Base):
     )
 
     category: Mapped["Category"] = relationship(back_populates="products")  # noqa: F821
+    images: Mapped[list["ProductImage"]] = relationship(  # noqa: F821
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="ProductImage.display_order, ProductImage.created_at",
+        lazy="selectin",
+    )
 
     @property
     def in_stock(self) -> bool:

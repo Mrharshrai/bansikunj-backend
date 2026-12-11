@@ -23,6 +23,7 @@ from alembic.operations import Operations
 from app.core.database import Base
 from app.models import (  # noqa: F401
     Address,
+    AdminAuditLog,
     Banner,
     CartItem,
     Category,
@@ -30,6 +31,7 @@ from app.models import (  # noqa: F401
     OrderItem,
     OrderStatusHistory,
     Product,
+    ProductImage,
     RefreshToken,
     User,
 )
@@ -71,6 +73,52 @@ class RecordingOperations(Operations):
             column = column._copy()
             table.append_column(column)
         return super().add_column(table_name, column, **kw)
+
+    def create_foreign_key(
+        self,
+        constraint_name,
+        source_table,
+        target_table,
+        source_cols,
+        target_cols,
+        **kw,
+    ):  # type: ignore[override]
+        # ``op.create_foreign_key`` on an existing table isn't recorded by the
+        # base recorder, so the offline diff would miss FKs added to tables that
+        # already exist (e.g. orders.coupon_id). Record it explicitly.
+        table = self.tables.get(source_table)
+        if table is not None:
+            fk = sa.ForeignKeyConstraint(
+                list(source_cols),
+                [f"{target_table}.{col}" for col in target_cols],
+                name=constraint_name,
+                ondelete=kw.get("ondelete"),
+                onupdate=kw.get("onupdate"),
+            )
+            table.append_constraint(fk)
+        return super().create_foreign_key(
+            constraint_name, source_table, target_table, source_cols, target_cols, **kw
+        )
+
+    def create_check_constraint(
+        self,
+        constraint_name,
+        table_name,
+        condition,
+        **kw,
+    ):  # type: ignore[override]
+        # ``op.create_check_constraint`` on an existing table isn't recorded by
+        # the base recorder, so the offline diff would miss checks added to
+        # tables that already exist (e.g. payments.refund_amount). Record it
+        # explicitly so the drift check compares like-for-like.
+        table = self.tables.get(table_name)
+        if table is not None:
+            table.append_constraint(
+                sa.CheckConstraint(condition, name=constraint_name)
+            )
+        return super().create_check_constraint(
+            constraint_name, table_name, condition, **kw
+        )
 
 
 def _module(path: pathlib.Path) -> dict:
@@ -272,6 +320,8 @@ def test_cascade_and_restrict_are_declared(upgrade_result):
         ("refresh_tokens", "user_id"): "CASCADE",
         # A category that still has products is a 409, never a silent cascade.
         ("products", "category_id"): "RESTRICT",
+        # Gallery rows are owned by their product and cannot outlive it.
+        ("product_images", "product_id"): "CASCADE",
         # Deleting a user or a product takes their cart lines with them, so a
         # line can never outlive the row it points at.
         ("cart_items", "user_id"): "CASCADE",
@@ -287,6 +337,31 @@ def test_cascade_and_restrict_are_declared(upgrade_result):
         ("order_status_history", "changed_by_id"): "SET NULL",
         # A payment cannot outlive the order it paid for.
         ("payments", "order_id"): "CASCADE",
+        # Refund history belongs to its payment; the actor survives as a null.
+        ("payment_refunds", "payment_id"): "CASCADE",
+        ("payment_refunds", "actor_id"): "SET NULL",
+        ("admin_audit_log", "actor_id"): "SET NULL",
+        # Stock history is financial-adjacent: a product cannot be deleted out
+        # from under it, while the actor's identity survives as a snapshot.
+        ("inventory_movements", "product_id"): "RESTRICT",
+        ("inventory_movements", "performed_by_id"): "SET NULL",
+        # Coupon redemption ledger.
+        ("coupon_applicable_products", "coupon_id"): "CASCADE",
+        ("coupon_applicable_products", "product_id"): "CASCADE",
+        ("coupon_applicable_categories", "coupon_id"): "CASCADE",
+        ("coupon_applicable_categories", "category_id"): "CASCADE",
+        ("coupon_usages", "coupon_id"): "CASCADE",
+        ("coupon_usages", "user_id"): "CASCADE",
+        ("coupon_usages", "order_id"): "CASCADE",
+        # An order snapshots the coupon it redeemed; a coupon cannot be deleted
+        # out from under a charged order.
+        ("orders", "coupon_id"): "RESTRICT",
+        # Reviews are owned by their product and author; the verifying order and
+        # the moderator survive as nulls so the record is not lost with them.
+        ("product_reviews", "product_id"): "CASCADE",
+        ("product_reviews", "user_id"): "CASCADE",
+        ("product_reviews", "order_id"): "SET NULL",
+        ("product_reviews", "moderated_by_id"): "SET NULL",
     }
     found: dict[tuple[str, str], str] = {}
     for table, mig_t in rec.tables.items():
@@ -310,17 +385,21 @@ def test_rendered_upgrade_sql_is_valid_postgres(upgrade_result):
         "CREATE TYPE order_status AS ENUM",
         "CREATE TYPE payment_method AS ENUM",
         "CREATE TYPE payment_status AS ENUM",
+        "CREATE TYPE refund_status AS ENUM",
         "CREATE TABLE users",
         "CREATE TABLE addresses",
         "CREATE TABLE refresh_tokens",
         "CREATE TABLE categories",
         "CREATE TABLE products",
+        "CREATE TABLE product_images",
         "CREATE TABLE banners",
         "CREATE TABLE cart_items",
         "CREATE TABLE orders",
         "CREATE TABLE order_items",
         "CREATE TABLE order_status_history",
         "CREATE TABLE payments",
+        "CREATE TABLE payment_refunds",
+        "CREATE TABLE admin_audit_log",
         "ON DELETE CASCADE",
         "ON DELETE RESTRICT",
         "ON DELETE SET NULL",
@@ -358,6 +437,17 @@ def test_order_status_enum_is_closed(upgrade_result):
         check("payment_method is cod or online", values == ["cod", "online"], str(values))
 
 
+def test_user_role_enum_is_rebuilt_before_the_check_constraint(upgrade_result):
+    """New enum labels cannot be used by a constraint added in the same tx."""
+    _rec, sql, _chain = upgrade_result
+    check("user_role is rebuilt", "CREATE TYPE user_role_new AS ENUM" in sql)
+    check(
+        "users.role is switched to the rebuilt type",
+        "ALTER TABLE users ALTER COLUMN role TYPE user_role_new" in sql,
+    )
+    check("rebuilt type is renamed", "ALTER TYPE user_role_new RENAME TO user_role" in sql)
+
+
 def test_money_invariants_are_database_enforced(upgrade_result):
     """The totals cannot be persisted inconsistent with their own parts."""
     rec, _sql, _chain = upgrade_result
@@ -386,13 +476,14 @@ def test_downgrade_drops_everything_in_reverse_order():
     at = {t: sql.find(f"DROP TABLE {t}") for t in (
         "refresh_tokens", "addresses", "products", "cart_items",
         "order_status_history", "order_items", "orders", "banners",
-        "payments", "categories", "users",
+        "payment_refunds", "payments", "categories", "users",
     )}
     check("all tables dropped", all(p >= 0 for p in at.values()), sql)
     # Revisions are downgraded newest-first, so 0003-0006's tables drop before
     # 0002's. What matters is that a table never drops before something it
     # references, and that the enum types go last of all.
-    check("payments drops first", at["payments"] == min(at.values()))
+    check("payment_refunds drops first", at["payment_refunds"] == min(at.values()))
+    check("payment_refunds drops before payments", at["payment_refunds"] < at["payments"])
     check("payments drops before orders", at["payments"] < at["orders"])
     check("cart_items drops before products", at["cart_items"] < at["products"])
     check("order_items drops before orders", at["order_items"] < at["orders"])
@@ -402,7 +493,8 @@ def test_downgrade_drops_everything_in_reverse_order():
     check("orders drop before users", at["orders"] < at["users"])
     check("products drop before categories", at["products"] < at["categories"])
     for child in ("refresh_tokens", "addresses", "products", "cart_items",
-                  "order_status_history", "order_items", "orders", "categories"):
+                  "order_status_history", "order_items", "orders", "categories",
+                  "payment_refunds"):
         check(f"{child} drops before users", at[child] < at["users"])
     # An enum must be dropped after every table whose columns use it. It does
     # *not* have to outlive unrelated tables: the chain downgrades newest-first,
@@ -414,10 +506,12 @@ def test_downgrade_drops_everything_in_reverse_order():
         # payment_status is introduced with its own column, so 0006 drops the
         # column and then the type before `orders` itself is dropped by 0004.
         "payment_status": ["payments"],
+        "refund_status": ["payment_refunds"],
     }
     for enum_name, tables in enum_users.items():
-        check(f"{enum_name} is dropped", f"DROP TYPE {enum_name}" in sql)
-        drop_type_at = sql.find(f"DROP TYPE {enum_name}")
+        drops = list(re.finditer(rf"DROP TYPE {enum_name}\b", sql, re.IGNORECASE))
+        check(f"{enum_name} is dropped", bool(drops), sql)
+        drop_type_at = drops[-1].start() if drops else -1
         for table in tables:
             drop_table_at = sql.find(f"DROP TABLE {table}")
             check(f"{table} exists to be dropped", drop_table_at >= 0)

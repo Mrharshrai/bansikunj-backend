@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
+from starlette.staticfiles import StaticFiles
 
 from .core.config import Settings, get_settings
 from .core.database import check_database_connection, dispose_engine
@@ -67,6 +69,18 @@ def _flatten_validation_errors(
         )
 
     return flattened
+
+
+def _validation_message(details: list[dict[str, Any]]) -> str:
+    if not details:
+        return "Request validation failed"
+    parts = []
+    for item in details[:3]:
+        field = item.get("field") or "body"
+        parts.append(f"{field}: {item.get('message', 'Invalid value')}")
+    extra = len(details) - len(parts)
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    return "Request validation failed: " + "; ".join(parts) + suffix
 
 
 @asynccontextmanager
@@ -169,10 +183,11 @@ def register_exception_handlers(application: FastAPI) -> None:
             error_count=len(exc.errors()),
         )
 
+        details = _flatten_validation_errors(exc.errors())
         return error_response(
-            message="Request validation failed",
+            message=_validation_message(details),
             error_code="validation_error",
-            details=_flatten_validation_errors(exc.errors()),
+            details=details,
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
@@ -187,10 +202,11 @@ def register_exception_handlers(application: FastAPI) -> None:
             path=request.url.path,
         )
 
+        details = _flatten_validation_errors(exc.errors())
         return error_response(
-            message="Request validation failed",
+            message=_validation_message(details),
             error_code="validation_error",
-            details=_flatten_validation_errors(exc.errors()),
+            details=details,
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         )
 
@@ -290,6 +306,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(
         api_router,
         prefix=resolved.API_V1_PREFIX,
+    )
+
+    # Serve locally-stored catalogue images. With Cloudinary configured the
+    # returned URLs point at Cloudinary and this mount is simply unused.
+    upload_dir = Path(resolved.UPLOAD_DIR)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    application.mount(
+        resolved.UPLOAD_URL_PREFIX,
+        StaticFiles(directory=upload_dir),
+        name="media",
     )
 
     # Root endpoint

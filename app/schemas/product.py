@@ -1,6 +1,7 @@
 """Product request/response schemas."""
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from decimal import Decimal
@@ -9,11 +10,33 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .category import normalise_slug
+from .product_image import ProductImageOut
 
-SortOption = Literal["popular", "price-asc", "price-desc", "rating", "newest"]
+SortOption = Literal[
+    "popular", "price-asc", "price-desc", "rating", "newest", "manual"
+]
 
 MAX_TAGS = 20
 MAX_TAG_LENGTH = 50
+
+#: SKUs are free-form stock codes but must be safe to embed in URLs/exports.
+_SKU_PATTERN = r"^[A-Z0-9][A-Z0-9._-]*$"
+
+
+def normalise_sku(value: str | None) -> str | None:
+    """Trim, upper-case, and validate a SKU; blank means "no SKU"."""
+    if value is None:
+        return None
+    value = value.strip().upper()
+    if not value:
+        return None
+    if len(value) > 64:
+        raise ValueError("sku must be 64 characters or fewer")
+    if not re.match(_SKU_PATTERN, value):
+        raise ValueError(
+            "sku may contain only letters, digits, dots, hyphens and underscores"
+        )
+    return value
 
 
 def _clean_tags(value: list[str] | None) -> list[str]:
@@ -45,12 +68,22 @@ class _ProductValidators:
     def _image(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        value = value.strip()
-        if not (value.startswith("http://") or value.startswith("https://") or value.startswith("/")):
-            raise ValueError(
-                "image_url must be an http(s) URL or a root-relative path, e.g. '/assets/cake.png'"
-            )
-        return value
+        value = value.strip().replace("\\", "/")
+        if not value:
+            return DEFAULT_PRODUCT_IMAGE
+        if value.startswith("assets/"):
+            value = f"/{value}"
+        if value.startswith("http://") or value.startswith("https://") or value.startswith("/"):
+            return value
+        # Reject any other URL scheme (``javascript:``, ``ftp:``, ``data:`` …);
+        # only http(s) and root-relative paths are safe to store and render.
+        if ":" in value.split("/", 1)[0]:
+            raise ValueError("image_url must be an http(s) URL or a root-relative path")
+        # Accept a plain filename like "chocolate-chip.jpg".
+        if "/" not in value and " " not in value and "." in value:
+            return f"/assets/images/products/{value.lstrip('/')}"
+        # Fall back instead of blocking product creation on a non-critical field.
+        return DEFAULT_PRODUCT_IMAGE
 
     @field_validator("tags")
     @classmethod
@@ -110,6 +143,14 @@ class _ProductValidators:
     def _slug(cls, value: str | None) -> str | None:
         return normalise_slug(value)
 
+    @field_validator("sku")
+    @classmethod
+    def _sku(cls, value: str | None) -> str | None:
+        return normalise_sku(value)
+
+
+DEFAULT_PRODUCT_IMAGE = "/assets/images/products/chocolate-chip.jpg"
+
 
 class ProductBase(_ProductValidators, BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -120,14 +161,17 @@ class ProductBase(_ProductValidators, BaseModel):
     category: str = Field(min_length=1, max_length=150)
     #: Derived from ``name`` by the service when omitted.
     slug: str | None = Field(default=None, max_length=200)
+    sku: str | None = Field(default=None, max_length=64)
     price: Decimal = Field(max_digits=12, decimal_places=2)
     mrp: Decimal | None = Field(default=None, max_digits=12, decimal_places=2)
     stock_quantity: int = Field(default=0, ge=0, le=10_000_000)
-    image_url: str = Field(max_length=500)
+    image_url: str = Field(default=DEFAULT_PRODUCT_IMAGE, max_length=500)
     weight: str | None = Field(default=None, max_length=80)
     tags: list[str] = Field(default_factory=list)
     is_active: bool = True
     is_best_seller: bool = False
+    is_featured: bool = False
+    display_order: int = Field(default=0, ge=0, le=100_000)
 
     @model_validator(mode="after")
     def _mrp_not_below_price(self) -> "ProductBase":
@@ -154,6 +198,7 @@ class ProductUpdate(_ProductValidators, BaseModel):
     description: str | None = Field(default=None, min_length=1, max_length=5000)
     category: str | None = Field(default=None, min_length=1, max_length=150)
     slug: str | None = Field(default=None, max_length=200)
+    sku: str | None = Field(default=None, max_length=64)
     price: Decimal | None = Field(default=None, max_digits=12, decimal_places=2)
     mrp: Decimal | None = Field(default=None, max_digits=12, decimal_places=2)
     stock_quantity: int | None = Field(default=None, ge=0, le=10_000_000)
@@ -162,6 +207,8 @@ class ProductUpdate(_ProductValidators, BaseModel):
     tags: list[str] | None = None
     is_active: bool | None = None
     is_best_seller: bool | None = None
+    is_featured: bool | None = None
+    display_order: int | None = Field(default=None, ge=0, le=100_000)
 
 
 class ProductOut(BaseModel):
@@ -178,6 +225,7 @@ class ProductOut(BaseModel):
     id: uuid.UUID
     name: str
     slug: str
+    sku: str | None = None
     description: str
     weight: str | None = None
 
@@ -193,10 +241,13 @@ class ProductOut(BaseModel):
     category_slug: str | None = None
 
     image_url: str
+    images: list[ProductImageOut] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
 
     is_active: bool
     is_best_seller: bool
+    is_featured: bool = False
+    display_order: int = 0
     rating: Decimal | None = None
     review_count: int = 0
 
@@ -215,6 +266,7 @@ class ProductOut(BaseModel):
             id=product.id,
             name=product.name,
             slug=product.slug,
+            sku=product.sku,
             description=product.description,
             weight=product.weight,
             price=product.price,
@@ -227,9 +279,15 @@ class ProductOut(BaseModel):
             category_name=category.name if category else None,
             category_slug=category.slug if category else None,
             image_url=product.image_url,
+            images=[
+                ProductImageOut.from_entity(image)
+                for image in (getattr(product, "images", None) or [])
+            ],
             tags=list(product.tags or []),
             is_active=product.is_active,
             is_best_seller=product.is_best_seller,
+            is_featured=product.is_featured,
+            display_order=product.display_order,
             rating=product.rating,
             review_count=product.review_count,
             created_at=product.created_at,

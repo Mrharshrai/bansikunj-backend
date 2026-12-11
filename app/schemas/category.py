@@ -80,6 +80,7 @@ class CategoryBase(_CategoryValidators, BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     image_url: str | None = Field(default=None, max_length=500)
     is_active: bool = True
+    is_featured: bool = False
     display_order: int = Field(default=0, ge=0, le=100_000)
 
 
@@ -97,6 +98,7 @@ class CategoryUpdate(_CategoryValidators, BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     image_url: str | None = Field(default=None, max_length=500)
     is_active: bool | None = None
+    is_featured: bool | None = None
     display_order: int | None = Field(default=None, ge=0, le=100_000)
 
 
@@ -111,6 +113,7 @@ class CategoryOut(BaseModel):
     description: str | None = None
     image_url: str | None = None
     is_active: bool
+    is_featured: bool = False
     display_order: int
     product_count: int = 0
     created_at: datetime
@@ -130,6 +133,7 @@ class CategoryOut(BaseModel):
             description=category.description,
             image_url=category.image_url,
             is_active=category.is_active,
+            is_featured=category.is_featured,
             display_order=category.display_order,
             product_count=product_count,
             created_at=category.created_at,

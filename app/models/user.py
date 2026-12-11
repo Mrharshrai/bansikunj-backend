@@ -24,12 +24,18 @@ class Role(StrEnum):
     """Authorisation roles.
 
     Values are stored lowercase in Postgres so they match the API surface.
-    Phase 8 replaces coarse role checks with a permission set; these four roles
-    remain the source of truth.
+    ``STAFF`` and ``DELIVERY_AGENT`` are retained for existing accounts; the
+    admin roles map to permission sets in ``core.permissions``.
     """
 
     CUSTOMER = "customer"
+    SUPER_ADMIN = "super_admin"
     ADMIN = "admin"
+    MANAGER = "manager"
+    ORDER_MANAGER = "order_manager"
+    INVENTORY_MANAGER = "inventory_manager"
+    PRODUCT_MANAGER = "product_manager"
+    CONTENT_MANAGER = "content_manager"
     STAFF = "staff"
     DELIVERY_AGENT = "delivery_agent"
 
@@ -54,7 +60,8 @@ class User(Base):
     __table_args__ = (
         CheckConstraint("char_length(email) > 2", name="email_min_length"),
         CheckConstraint(
-            "role IN ('customer', 'admin', 'staff', 'delivery_agent')",
+            "role IN ('customer', 'super_admin', 'admin', 'manager', 'order_manager', "
+            "'inventory_manager', 'product_manager', 'content_manager', 'staff', 'delivery_agent')",
             name="valid_role",
         ),
         Index("uq_users_email_lower", "email", unique=True),

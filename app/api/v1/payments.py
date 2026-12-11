@@ -7,28 +7,43 @@ provider signature over the raw body, not by a bearer token.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Request, status
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, status
 
 from ...core.config import Settings
-from ...core.dependencies import CurrentUser, DbSessionDep, SettingsDep
+from ...core.dependencies import (
+    AdminContext,
+    CurrentUser,
+    DbSessionDep,
+    SettingsDep,
+    admin_context,
+)
 from ...core.envelope import SuccessEnvelope
 from ...core.exceptions import ServiceUnavailableError
+from ...core.permissions import Permission
+from ...models.payment import PaymentStatus
 from ...schemas.payment import (
+    PaymentDetailOut,
     PaymentOut,
+    PaymentPage,
+    PaymentRefundOut,
     PaymentResult,
     PaymentVerifyIn,
     RazorpayOrderOut,
+    RefundRequestIn,
     WebhookAck,
 )
 from ...schemas.order import OrderOut
+from ...repositories.payment_repository import PaymentFilter, PaymentRepository
 from ...services.payment_service import PaymentService
 from ...services.razorpay_client import RazorpayClient
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
 PaymentOrderIdPath = Annotated[uuid.UUID, Path(description="Order id")]
+PaymentIdPath = Annotated[uuid.UUID, Path(description="Payment id")]
 
 
 def get_payment_gateway(settings: SettingsDep) -> RazorpayClient:
@@ -46,6 +61,24 @@ def get_payment_service(
 
 
 PaymentServiceDep = Annotated[PaymentService, Depends(get_payment_service)]
+AdminRefundDep = Annotated[
+    AdminContext,
+    Depends(
+        admin_context(Permission.ORDERS_MANAGE, Permission.PAYMENTS_MANAGE)
+    ),
+]
+AdminPaymentsViewDep = Annotated[
+    AdminContext, Depends(admin_context(Permission.PAYMENTS_VIEW))
+]
+
+
+def get_payment_repository(session: DbSessionDep) -> PaymentRepository:
+    return PaymentRepository(session)
+
+
+PaymentRepositoryDep = Annotated[
+    PaymentRepository, Depends(get_payment_repository)
+]
 
 
 @router.post(
@@ -119,6 +152,111 @@ async def get_payment(
     return SuccessEnvelope[PaymentOut](
         message="Payment retrieved successfully",
         data=PaymentOut.model_validate(payment),
+    )
+
+
+@router.get(
+    "/admin/all",
+    response_model=SuccessEnvelope[PaymentPage],
+    summary="List payment transactions (admin)",
+)
+async def list_payments(
+    repo: PaymentRepositoryDep,
+    _: AdminPaymentsViewDep,
+    q: str | None = Query(None, description="Match transaction or order id."),
+    status: PaymentStatus | None = Query(
+        None, description="Only this payment status."
+    ),
+    method: str | None = Query(
+        None, description="Provider method, e.g. card, upi or netbanking."
+    ),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+) -> SuccessEnvelope[PaymentPage]:
+    """Every provider payment with its order reference, amount and status."""
+    payments, total = await repo.list_payments(
+        filters=PaymentFilter(
+            q=q,
+            status=status,
+            method=method,
+            date_from=date_from,
+            date_to=date_to,
+        ),
+        limit=limit,
+        offset=(page - 1) * limit,
+    )
+    return SuccessEnvelope(
+        message="Payments retrieved successfully",
+        data=PaymentPage.build(
+            [PaymentOut.model_validate(payment) for payment in payments],
+            total=total,
+            page=page,
+            limit=limit,
+        ),
+    )
+
+
+@router.get(
+    "/admin/{payment_id}",
+    response_model=SuccessEnvelope[PaymentDetailOut],
+    summary="Get a payment with its refund history (admin)",
+)
+async def get_payment_detail(
+    payment_id: PaymentIdPath,
+    service: PaymentServiceDep,
+    _: AdminPaymentsViewDep,
+) -> SuccessEnvelope[PaymentDetailOut]:
+    """A single transaction, the order it paid for, and every refund attempt."""
+    payment, order, refunds = await service.admin_detail(payment_id)
+    return SuccessEnvelope[PaymentDetailOut](
+        message="Payment retrieved successfully",
+        data=PaymentDetailOut(
+            payment=PaymentOut.model_validate(payment),
+            order=OrderOut.from_entity(order) if order is not None else None,
+            refunds=[PaymentRefundOut.model_validate(refund) for refund in refunds],
+        ),
+    )
+
+
+@router.post(
+    "/admin/orders/{order_id}/refund",
+    response_model=SuccessEnvelope[PaymentResult],
+    summary="Refund and cancel any order (admin)",
+)
+async def admin_refund_payment(
+    order_id: PaymentOrderIdPath,
+    payload: RefundRequestIn,
+    service: PaymentServiceDep,
+    admin: AdminRefundDep,
+) -> SuccessEnvelope[PaymentResult]:
+    order, payment = await service.admin_refund(
+        admin.user.id,
+        order_id,
+        amount=payload.amount,
+        note=payload.note,
+        idempotency_key=payload.idempotency_key,
+    )
+    await admin.record(
+        "payment.refunded",
+        "order",
+        str(order_id),
+        {
+            "payment_id": str(payment.id),
+            "refund_id": payment.provider_refund_id,
+            "refund_amount": str(payment.refund_amount),
+            "order_status": order.status.value,
+            "note": payload.note,
+            "idempotency_key": payload.idempotency_key,
+        },
+    )
+    return SuccessEnvelope[PaymentResult](
+        message="Payment refunded",
+        data=PaymentResult(
+            order=OrderOut.from_entity(order),
+            payment=PaymentOut.model_validate(payment),
+        ),
     )
 
 

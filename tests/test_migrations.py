@@ -68,7 +68,18 @@ async def test_user_role_is_a_native_enum_with_expected_values(engine):
             "WHERE t.typname = 'user_role' ORDER BY e.enumsortorder"
         )
     labels = {r[0] for r in rows}
-    assert labels == {"customer", "admin", "staff", "delivery_agent"}
+    assert labels == {
+        "customer",
+        "super_admin",
+        "admin",
+        "manager",
+        "order_manager",
+        "inventory_manager",
+        "product_manager",
+        "content_manager",
+        "staff",
+        "delivery_agent",
+    }
 
 
 async def test_single_use_token_hashes_are_indexed(engine):

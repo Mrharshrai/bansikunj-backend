@@ -27,8 +27,8 @@ from app.models.order import (
     OrderStatusHistory,
     PaymentMethod,
 )
-from app.models.payment import Payment, PaymentStatus
-from app.models.user import User
+from app.models.payment import Payment, PaymentRefund, PaymentStatus, RefundStatus
+from app.models.user import Role, User
 from app.services.payment_service import (
     compute_checkout_signature,
     compute_webhook_signature,
@@ -269,6 +269,24 @@ async def post_webhook(
             "X-Razorpay-Signature": signature,
         },
     )
+
+
+def refund_webhook_body(
+    *,
+    event: str,
+    refund_id: str,
+    provider_payment_id: str,
+    amount_paise: int,
+    error: dict | None = None,
+) -> dict:
+    entity: dict = {
+        "id": refund_id,
+        "payment_id": provider_payment_id,
+        "amount": amount_paise,
+    }
+    if error is not None:
+        entity["error"] = error
+    return {"event": event, "payload": {"refund": {"entity": entity}}}
 
 
 class TestAuth:
@@ -986,6 +1004,374 @@ class TestRefundAndCancel:
         )
         assert response.status_code == 404
         assert (await order_row(session, uuid.UUID(order["id"]))).status is OrderStatus.CONFIRMED
+
+    async def _admin_headers(
+        self, payment_client: AsyncClient, session: AsyncSession
+    ) -> dict[str, str]:
+        admin = await _make_user(session, role=Role.ADMIN, full_name="Refund Admin")
+        return await auth_header_for(payment_client, admin)
+
+    async def test_admin_partial_refund_records_gateway_refund_without_cancelling(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+        gateway: FakeGateway,
+    ):
+        product = await seed_product(
+            session, price=Decimal("200.00"), stock_quantity=10
+        )
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_partial_1"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+
+        response = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json={"amount": "50.00", "note": "partial"},
+            headers=admin_headers,
+        )
+        assert response.status_code == 200, response.text
+        result = data(response)
+        # Partial refund: order stays live, payment stays PAID, refund recorded.
+        assert result["order"]["status"] == OrderStatus.CONFIRMED
+        assert result["order"]["payment_status"] == PaymentStatus.PAID.value
+        assert result["payment"]["status"] == PaymentStatus.PAID.value
+        assert result["payment"]["provider_refund_id"] == "rfnd_test_1"
+        assert Decimal(result["payment"]["refund_amount"]) == Decimal("50.00")
+
+        assert gateway.refunds == [
+            {
+                "provider_payment_id": "pay_partial_1",
+                "amount_paise": 5000,
+                "notes": {"order_id": order["id"], "reason": "admin_refund"},
+            }
+        ]
+
+    async def test_admin_partial_then_full_refund_reaches_fully_refunded(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+        gateway: FakeGateway,
+    ):
+        product = await seed_product(
+            session, price=Decimal("200.00"), stock_quantity=10
+        )
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_partial_2"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+
+        await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json={"amount": "80.00"},
+            headers=admin_headers,
+        )
+        final = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json={"amount": "219.00"},
+            headers=admin_headers,
+        )
+        assert final.status_code == 200, final.text
+        result = data(final)
+        assert result["order"]["status"] == OrderStatus.CANCELLED.value
+        assert result["payment"]["status"] == PaymentStatus.REFUNDED.value
+        assert Decimal(result["payment"]["refund_amount"]) == Decimal("299.00")
+        assert len(gateway.refunds) == 2
+        assert gateway.refunds[1]["amount_paise"] == 21900
+
+    async def test_admin_refund_exceeding_remaining_is_rejected(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("100.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_over"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+
+        response = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json={"amount": "9999.00"},
+            headers=admin_headers,
+        )
+        assert response.status_code == 409
+        assert response.json()["error_code"] == "refund_amount_exceeds_remaining"
+
+    async def test_admin_list_payments_includes_transaction_fields(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+        gateway: FakeGateway,
+    ):
+        product = await seed_product(session, price=Decimal("150.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_list_1"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+
+        response = await payment_client.get(
+            f"{PAYMENTS}/admin/all", headers=admin_headers
+        )
+        assert response.status_code == 200, response.text
+        body = data(response)
+        assert body["total"] >= 1
+        found = [
+            p
+            for p in body["payments"]
+            if p["provider_payment_id"] == "pay_list_1"
+        ]
+        assert len(found) == 1
+        txn = found[0]
+        assert txn["order_id"] == order["id"]
+        assert txn["provider_payment_id"] == "pay_list_1"
+        assert Decimal(txn["amount"]) == Decimal(order["total"])
+        assert txn["status"] == PaymentStatus.PAID
+        assert txn["paid_at"] is not None
+
+
+    async def test_admin_list_payments_filters_by_method_and_order_id(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("150.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_filter_1"
+        )
+        payment = await payment_row(session, uuid.UUID(order["id"]))
+        payment.method = "card"
+        await session.flush()
+        admin_headers = await self._admin_headers(payment_client, session)
+
+        by_method = data(
+            await payment_client.get(
+                f"{PAYMENTS}/admin/all",
+                params={"method": "CARD"},
+                headers=admin_headers,
+            )
+        )
+        assert any(
+            p["provider_payment_id"] == "pay_filter_1"
+            for p in by_method["payments"]
+        )
+
+        by_order = data(
+            await payment_client.get(
+                f"{PAYMENTS}/admin/all",
+                params={"q": order["id"]},
+                headers=admin_headers,
+            )
+        )
+        assert any(
+            p["provider_payment_id"] == "pay_filter_1"
+            for p in by_order["payments"]
+        )
+
+    async def test_admin_payment_detail_includes_order_and_refunds(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("200.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_detail_1"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+        refund = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json={"amount": "50.00", "note": "damaged"},
+            headers=admin_headers,
+        )
+        assert refund.status_code == 200, refund.text
+        payment = await payment_row(session, uuid.UUID(order["id"]))
+
+        response = await payment_client.get(
+            f"{PAYMENTS}/admin/{payment.id}", headers=admin_headers
+        )
+        assert response.status_code == 200, response.text
+        body = data(response)
+        assert body["payment"]["id"] == str(payment.id)
+        assert body["order"]["id"] == order["id"]
+        assert len(body["refunds"]) == 1
+        detail = body["refunds"][0]
+        assert detail["provider_refund_id"] == "rfnd_test_1"
+        assert detail["status"] == RefundStatus.PROCESSED.value
+        assert Decimal(detail["amount"]) == Decimal("50.00")
+        assert detail["actor_id"] is not None
+
+    async def test_admin_payment_detail_unknown_is_a_404(
+        self, payment_client: AsyncClient, session: AsyncSession
+    ):
+        admin_headers = await self._admin_headers(payment_client, session)
+        response = await payment_client.get(
+            f"{PAYMENTS}/admin/{uuid.uuid4()}", headers=admin_headers
+        )
+        assert response.status_code == 404
+        assert response.json()["error_code"] == "payment_not_found"
+
+    async def test_admin_refund_with_idempotency_key_charges_once(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+        gateway: FakeGateway,
+    ):
+        product = await seed_product(session, price=Decimal("200.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_idem_1"
+        )
+        admin_headers = await self._admin_headers(payment_client, session)
+        payload = {"amount": "50.00", "idempotency_key": "refund-key-1"}
+
+        first = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json=payload,
+            headers=admin_headers,
+        )
+        second = await payment_client.post(
+            f"{PAYMENTS}/admin/orders/{order['id']}/refund",
+            json=payload,
+            headers=admin_headers,
+        )
+        assert first.status_code == 200, first.text
+        assert second.status_code == 200, second.text
+        assert len(gateway.refunds) == 1
+        assert (
+            Decimal(data(second)["payment"]["refund_amount"])
+            == Decimal("50.00")
+        )
+
+        rows = (
+            await session.execute(
+                select(PaymentRefund).where(
+                    PaymentRefund.payment_id == uuid.UUID(paid["payment"]["id"])
+                )
+            )
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].idempotency_key == "refund-key-1"
+
+    async def test_refund_webhook_records_a_full_refund_without_cancelling(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("200.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_wh_refund_1"
+        )
+        total_paise = int((Decimal(order["total"]) * 100).to_integral_value())
+        body = refund_webhook_body(
+            event="refund.processed",
+            refund_id="rfnd_wh_1",
+            provider_payment_id="pay_wh_refund_1",
+            amount_paise=total_paise,
+        )
+        response = await post_webhook(payment_client, body)
+        assert response.status_code == 200, response.text
+        ack = data(response)
+        assert ack["handled"] is True
+        assert ack["status"] == PaymentStatus.REFUNDED.value
+
+        payment = await payment_row(session, uuid.UUID(order["id"]))
+        await session.refresh(payment)
+        assert payment.status is PaymentStatus.REFUNDED
+        assert payment.refund_amount == Decimal(order["total"])
+
+        order_record = await order_row(session, uuid.UUID(order["id"]))
+        await session.refresh(order_record)
+        assert order_record.status is OrderStatus.CONFIRMED
+        assert order_record.payment_status is PaymentStatus.REFUNDED
+
+        refunds = (
+            await session.execute(
+                select(PaymentRefund).where(PaymentRefund.payment_id == payment.id)
+            )
+        ).scalars().all()
+        assert len(refunds) == 1
+        assert refunds[0].provider_refund_id == "rfnd_wh_1"
+        assert refunds[0].status is RefundStatus.PROCESSED
+
+    async def test_failed_refund_webhook_records_failure_without_moving_money(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("100.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_wh_fail_1"
+        )
+        body = refund_webhook_body(
+            event="refund.failed",
+            refund_id="rfnd_wh_fail_1",
+            provider_payment_id="pay_wh_fail_1",
+            amount_paise=5000,
+            error={"description": "card declined"},
+        )
+        response = await post_webhook(payment_client, body)
+        assert response.status_code == 200, response.text
+        assert data(response)["status"] == PaymentStatus.PAID.value
+
+        payment = await payment_row(session, uuid.UUID(order["id"]))
+        await session.refresh(payment)
+        assert payment.status is PaymentStatus.PAID
+        assert payment.refund_amount == Decimal("0.00")
+
+        refund = (
+            await session.execute(
+                select(PaymentRefund).where(
+                    PaymentRefund.provider_refund_id == "rfnd_wh_fail_1"
+                )
+            )
+        ).scalar_one()
+        assert refund.status is RefundStatus.FAILED
+        assert refund.failure_reason == "card declined"
+
+    async def test_refund_failure_does_not_downgrade_a_processed_refund(
+        self,
+        payment_client: AsyncClient,
+        session: AsyncSession,
+        customer_headers,
+    ):
+        product = await seed_product(session, price=Decimal("100.00"))
+        order, paid = await paid_payment(
+            payment_client, customer_headers, product, payment_id="pay_wh_dn_1"
+        )
+        total_paise = int((Decimal(order["total"]) * 100).to_integral_value())
+        processed = refund_webhook_body(
+            event="refund.processed",
+            refund_id="rfnd_wh_dn_1",
+            provider_payment_id="pay_wh_dn_1",
+            amount_paise=total_paise,
+        )
+        await post_webhook(payment_client, processed)
+        failed = refund_webhook_body(
+            event="refund.failed",
+            refund_id="rfnd_wh_dn_1",
+            provider_payment_id="pay_wh_dn_1",
+            amount_paise=total_paise,
+        )
+        response = await post_webhook(payment_client, failed)
+        assert response.status_code == 200, response.text
+        assert data(response)["handled"] is False
+
+        refund = (
+            await session.execute(
+                select(PaymentRefund).where(
+                    PaymentRefund.provider_refund_id == "rfnd_wh_dn_1"
+                )
+            )
+        ).scalar_one()
+        assert refund.status is RefundStatus.PROCESSED
 
 
 class TestDatabaseConstraints:

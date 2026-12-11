@@ -6,16 +6,25 @@ parameterised route (a product slug could legitimately be ``tags``).
 """
 from __future__ import annotations
 
+import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query, status
+from fastapi import APIRouter, Depends, File, Form, Path, Query, UploadFile, status
 from pydantic import BaseModel
 
-from ...core.dependencies import DbSessionDep, require_admin
+from ...core.dependencies import (
+    AdminContext,
+    DbSessionDep,
+    ImageStorageDep,
+    OptionalUser,
+    SettingsDep,
+    admin_context,
+)
 from ...core.envelope import SuccessEnvelope
 from ...core.exceptions import ValidationError
-from ...models.user import User
+from ...core.logging import get_logger
+from ...core.permissions import Permission, has_permission
 from ...repositories.product_repository import ProductFilter
 from ...schemas.product import (
     InventoryItem,
@@ -27,9 +36,16 @@ from ...schemas.product import (
     SortOption,
     StockAdjustment,
 )
+from ...schemas.product_image import (
+    ProductImageList,
+    ProductImageOut,
+    ProductImageUpdate,
+)
+from ...services.image_upload import read_validated_upload
 from ...services.product_service import ProductService
 
 router = APIRouter(prefix="/products", tags=["products"])
+logger = get_logger(__name__)
 
 
 def get_product_service(session: DbSessionDep) -> ProductService:
@@ -37,11 +53,17 @@ def get_product_service(session: DbSessionDep) -> ProductService:
 
 
 ProductServiceDep = Annotated[ProductService, Depends(get_product_service)]
-AdminDep = Annotated[User, Depends(require_admin)]
+InventoryDep = Annotated[AdminContext, Depends(admin_context(Permission.INVENTORY_VIEW))]
+ProductWriteDep = Annotated[AdminContext, Depends(admin_context(Permission.PRODUCTS_MANAGE))]
+StockDep = Annotated[AdminContext, Depends(admin_context(Permission.INVENTORY_MANAGE))]
 
 
 class SingleProduct(BaseModel):
     product: ProductOut
+
+
+class SingleImage(BaseModel):
+    image: ProductImageOut
 
 
 class StockAdjustmentResult(BaseModel):
@@ -89,7 +111,7 @@ async def list_tags(service: ProductServiceDep) -> SuccessEnvelope[TagList]:
 )
 async def list_inventory(
     service: ProductServiceDep,
-    _: AdminDep,
+    _: InventoryDep,
     low_stock_threshold: Annotated[
         int, Query(ge=0, le=10_000_000, description="Units at or below which stock is 'low'.")
     ] = 10,
@@ -167,16 +189,24 @@ async def list_products(
     min_price: Annotated[str | None, Query(description="Inclusive lower price bound.")] = None,
     max_price: Annotated[str | None, Query(description="Inclusive upper price bound.")] = None,
     is_best_seller: Annotated[bool | None, Query(description="Only best sellers.")] = None,
+    is_featured: Annotated[bool | None, Query(description="Only featured products.")] = None,
     in_stock: Annotated[bool | None, Query(description="Filter by availability.")] = None,
+    include_inactive: Annotated[
+        bool,
+        Query(description="Include delisted products. Requires catalogue admin rights."),
+    ] = False,
     sort: Annotated[SortOption, Query(description="Result ordering.")] = "popular",
     page: Annotated[int, Query(ge=1, description="1-based page number.")] = 1,
     limit: Annotated[int, Query(ge=1, le=100, description="Items per page.")] = 20,
+    viewer: OptionalUser = None,
 ) -> SuccessEnvelope[ProductPage]:
     """Paginated, filtered, sorted product listing.
 
-    Only active products are returned. The total reflects the filters, not the
-    page, so a client can compute the number of pages.
+    Only active products are returned unless an admin asks for delisted ones.
+    The total reflects the filters, not the page, so a client can compute the
+    number of pages.
     """
+    can_view_inactive = has_permission(viewer, Permission.PRODUCTS_VIEW)
     low = _money(min_price, "min_price")
     high = _money(max_price, "max_price")
     if low is not None and high is not None and low > high:
@@ -193,7 +223,9 @@ async def list_products(
         min_price=low,
         max_price=high,
         is_best_seller=is_best_seller,
+        is_featured=is_featured,
         in_stock=in_stock,
+        include_inactive=include_inactive and can_view_inactive,
     )
     products, total = await service.list_products(
         filters=filters, sort=sort, page=page, limit=limit
@@ -216,11 +248,181 @@ async def list_products(
                     "min_price": str(low) if low is not None else None,
                     "max_price": str(high) if high is not None else None,
                     "is_best_seller": filters.is_best_seller,
+                    "is_featured": filters.is_featured,
                     "in_stock": filters.in_stock,
+                    "include_inactive": filters.include_inactive or None,
                 }.items()
                 if v is not None
             },
         ),
+    )
+
+
+@router.get(
+    "/{reference}/images",
+    response_model=SuccessEnvelope[ProductImageList],
+    summary="List a product's gallery images",
+)
+async def list_product_images(
+    reference: str,
+    service: ProductServiceDep,
+    include_inactive: Annotated[
+        bool, Query(description="Allow fetching images for a delisted product.")
+    ] = False,
+    viewer: OptionalUser = None,
+) -> SuccessEnvelope[ProductImageList]:
+    """Gallery images in display order. The public may only read active products."""
+    can_view_inactive = has_permission(viewer, Permission.PRODUCTS_VIEW)
+    product = await service.get(
+        reference, include_inactive=include_inactive and can_view_inactive
+    )
+    images = await service.list_images(product.id)
+    return SuccessEnvelope[ProductImageList](
+        message="Product images retrieved successfully",
+        data=ProductImageList(
+            images=[ProductImageOut.from_entity(image) for image in images],
+            total=len(images),
+        ),
+    )
+
+
+@router.post(
+    "/{reference}/images",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SuccessEnvelope[SingleImage],
+    summary="Upload a product gallery image",
+)
+async def upload_product_image(
+    reference: str,
+    service: ProductServiceDep,
+    storage: ImageStorageDep,
+    settings: SettingsDep,
+    actor: ProductWriteDep,
+    file: Annotated[UploadFile, File(description="JPG, PNG, WEBP or GIF.")],
+    alt_text: Annotated[str | None, Form(max_length=255)] = None,
+    is_primary: Annotated[bool, Form(description="Use as the product cover.")] = False,
+    display_order: Annotated[int | None, Form(ge=0, le=100_000)] = None,
+) -> SuccessEnvelope[SingleImage]:
+    """Validate, store, and attach an image.
+
+    The first image for a product becomes primary automatically; the legacy
+    ``products.image_url`` cover is updated whenever a primary is created, so the
+    storefront needs no special case.
+    """
+    product = await service.get(reference, include_inactive=True)
+    data, extension, content_type = await read_validated_upload(file, settings)
+    stored = await storage.save(
+        data,
+        filename=f"image{extension}",
+        content_type=content_type,
+        folder="products",
+    )
+    try:
+        _, image = await service.add_image(
+            product.id,
+            url=stored.url,
+            storage_key=stored.key,
+            alt_text=alt_text,
+            is_primary=is_primary,
+            display_order=display_order,
+        )
+    except Exception:
+        # Do not leave an orphaned object behind if the database write fails.
+        try:
+            await storage.delete(stored.key)
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            logger.warning("product.image_cleanup_failed", key=stored.key)
+        raise
+
+    await actor.record(
+        "product.image_uploaded",
+        "product",
+        str(product.id),
+        {"image_id": str(image.id), "primary": image.is_primary},
+    )
+    return SuccessEnvelope[SingleImage](
+        message="Image uploaded successfully",
+        data=SingleImage(image=ProductImageOut.from_entity(image)),
+    )
+
+
+@router.patch(
+    "/{reference}/images/{image_id}",
+    response_model=SuccessEnvelope[SingleImage],
+    summary="Update a gallery image",
+)
+async def update_product_image(
+    reference: str,
+    image_id: uuid.UUID,
+    payload: ProductImageUpdate,
+    service: ProductServiceDep,
+    actor: ProductWriteDep,
+) -> SuccessEnvelope[SingleImage]:
+    """Change alt text, display order, or mark the image primary."""
+    _, image = await service.update_image(reference, image_id, payload)
+    await actor.record(
+        "product.image_updated",
+        "product",
+        str(image.product_id),
+        {"image_id": str(image.id), "fields": sorted(payload.model_dump(exclude_unset=True))},
+    )
+    return SuccessEnvelope[SingleImage](
+        message="Image updated successfully",
+        data=SingleImage(image=ProductImageOut.from_entity(image)),
+    )
+
+
+@router.post(
+    "/{reference}/images/{image_id}/primary",
+    response_model=SuccessEnvelope[SingleImage],
+    summary="Make an image the product cover",
+)
+async def set_primary_product_image(
+    reference: str,
+    image_id: uuid.UUID,
+    service: ProductServiceDep,
+    actor: ProductWriteDep,
+) -> SuccessEnvelope[SingleImage]:
+    _, image = await service.set_primary_image(reference, image_id)
+    await actor.record(
+        "product.image_primary_set",
+        "product",
+        str(image.product_id),
+        {"image_id": str(image.id)},
+    )
+    return SuccessEnvelope[SingleImage](
+        message="Primary image updated successfully",
+        data=SingleImage(image=ProductImageOut.from_entity(image)),
+    )
+
+
+@router.delete(
+    "/{reference}/images/{image_id}",
+    response_model=SuccessEnvelope[None],
+    summary="Delete a gallery image",
+)
+async def delete_product_image(
+    reference: str,
+    image_id: uuid.UUID,
+    service: ProductServiceDep,
+    storage: ImageStorageDep,
+    actor: ProductWriteDep,
+) -> SuccessEnvelope[None]:
+    """Delete an image; if it was primary the next one is promoted automatically."""
+    product, storage_key = await service.remove_image(reference, image_id)
+    if storage_key:
+        try:
+            await storage.delete(storage_key)
+        except Exception:  # noqa: BLE001 - a stale object must not fail the delete
+            logger.warning("product.image_delete_failed", key=storage_key)
+    await actor.record(
+        "product.image_deleted",
+        "product",
+        str(product.id),
+        {"image_id": str(image_id)},
+    )
+    return SuccessEnvelope[None](
+        message="Image deleted successfully", data=None
     )
 
 
@@ -235,13 +437,21 @@ async def get_product(
         Path(description="Product UUID or slug, e.g. 'belgian-dark-chunk'."),
     ],
     service: ProductServiceDep,
+    include_inactive: Annotated[
+        bool,
+        Query(description="Fetch a delisted product. Requires catalogue admin rights."),
+    ] = False,
+    viewer: OptionalUser = None,
 ) -> SuccessEnvelope[SingleProduct]:
     """Fetch a product by id or slug.
 
-    An inactive product returns 404, so a delisted item cannot be discovered by
-    guessing its id.
+    An inactive product returns 404 for the public, so a delisted item cannot be
+    discovered by guessing its id; admins opt in with ``include_inactive``.
     """
-    product = await service.get(reference)
+    can_view_inactive = has_permission(viewer, Permission.PRODUCTS_VIEW)
+    product = await service.get(
+        reference, include_inactive=include_inactive and can_view_inactive
+    )
     return SuccessEnvelope[SingleProduct](
         message="Product retrieved",
         data=SingleProduct(product=ProductOut.from_entity(product)),
@@ -255,10 +465,11 @@ async def get_product(
     summary="Create a product",
 )
 async def create_product(
-    payload: ProductCreate, service: ProductServiceDep, _: AdminDep
+    payload: ProductCreate, service: ProductServiceDep, actor: ProductWriteDep
 ) -> SuccessEnvelope[SingleProduct]:
     """Create a product. ``category`` is a slug; ``slug`` is derived if omitted."""
-    product = await service.create(payload)
+    product = await service.create(payload, performed_by=actor.user)
+    await actor.record("product.created", "product", str(product.id), {"name": product.name})
     return SuccessEnvelope[SingleProduct](
         message="Product created successfully",
         data=SingleProduct(product=ProductOut.from_entity(product)),
@@ -271,10 +482,11 @@ async def create_product(
     summary="Replace a product",
 )
 async def replace_product(
-    reference: str, payload: ProductCreate, service: ProductServiceDep, _: AdminDep
+    reference: str, payload: ProductCreate, service: ProductServiceDep, actor: ProductWriteDep
 ) -> SuccessEnvelope[SingleProduct]:
     """Full replacement: every field is taken from the body, defaults included."""
-    product = await service.replace(reference, payload)
+    product = await service.replace(reference, payload, performed_by=actor.user)
+    await actor.record("product.replaced", "product", str(product.id), {"name": product.name})
     return SuccessEnvelope[SingleProduct](
         message="Product updated successfully",
         data=SingleProduct(product=ProductOut.from_entity(product)),
@@ -287,10 +499,16 @@ async def replace_product(
     summary="Partially update a product",
 )
 async def patch_product(
-    reference: str, payload: ProductUpdate, service: ProductServiceDep, _: AdminDep
+    reference: str, payload: ProductUpdate, service: ProductServiceDep, actor: ProductWriteDep
 ) -> SuccessEnvelope[SingleProduct]:
     """Only fields present in the body are changed."""
-    product = await service.update(reference, payload)
+    product = await service.update(reference, payload, performed_by=actor.user)
+    await actor.record(
+        "product.updated",
+        "product",
+        str(product.id),
+        {"fields": sorted(payload.model_dump(exclude_unset=True).keys())},
+    )
     return SuccessEnvelope[SingleProduct](
         message="Product updated successfully",
         data=SingleProduct(product=ProductOut.from_entity(product)),
@@ -303,7 +521,7 @@ async def patch_product(
     summary="Adjust stock (admin)",
 )
 async def adjust_product_stock(
-    reference: str, payload: StockAdjustment, service: ProductServiceDep, _: AdminDep
+    reference: str, payload: StockAdjustment, service: ProductServiceDep, actor: StockDep
 ) -> SuccessEnvelope[StockAdjustmentResult]:
     """Change a product's quantity without touching any other field.
 
@@ -315,7 +533,15 @@ async def adjust_product_stock(
     edit to the price or description, which is what made editing stock through
     the full product form unsafe.
     """
-    product, previous, new = await service.adjust_stock(reference, payload)
+    product, previous, new = await service.adjust_stock(
+        reference, payload, performed_by=actor.user
+    )
+    await actor.record(
+        "product.stock_adjusted",
+        "product",
+        str(product.id),
+        {"previous_quantity": previous, "new_quantity": new, "reason": payload.reason},
+    )
     return SuccessEnvelope[StockAdjustmentResult](
         message="Stock updated successfully",
         data=StockAdjustmentResult(
@@ -334,14 +560,15 @@ async def adjust_product_stock(
     summary="Delist a product",
 )
 async def delete_product(
-    reference: str, service: ProductServiceDep, _: AdminDep
+    reference: str, service: ProductServiceDep, actor: ProductWriteDep
 ) -> SuccessEnvelope[None]:
     """Delist a product (soft delete).
 
     The row is kept so historical orders keep referring to a real product; it
     disappears from every public listing immediately.
     """
-    await service.deactivate(reference)
+    product = await service.deactivate(reference)
+    await actor.record("product.delisted", "product", str(product.id), {"name": product.name})
     return SuccessEnvelope[None](message="Product delisted successfully", data=None)
 
 

@@ -36,9 +36,22 @@ from app.models import (  # noqa: F401
     Address,
     Banner,
     Category,
+    Coupon,
+    CouponApplicableCategory,
+    CouponApplicableProduct,
+    CouponDiscountType,
+    CouponUsage,
+    NewsletterSource,
+    NewsletterSubscription,
+    Order,
+    OrderItem,
+    OrderStatus,
+    PaymentMethod,
     Product,
+    ProductReview,
     RefreshToken,
     Role,
+    Testimonial,
     User,
 )
 from app.repositories.user_repository import UserRepository
@@ -296,6 +309,9 @@ async def make_product(
     stock_quantity: int = 10,
     is_active: bool = True,
     is_best_seller: bool = False,
+    is_featured: bool = False,
+    display_order: int = 0,
+    sku: str | None = None,
     tags: list[str] | None = None,
     review_count: int = 0,
     rating: Decimal | None = None,
@@ -310,12 +326,15 @@ async def make_product(
         category_id=category.id,
         name=label,
         slug=slug or f"prod-{uuid.uuid4().hex[:10]}",
+        sku=sku,
         description=description,
         price=price,
         mrp=mrp,
         stock_quantity=stock_quantity,
         is_active=is_active,
         is_best_seller=is_best_seller,
+        is_featured=is_featured,
+        display_order=display_order,
         tags=tags or [],
         review_count=review_count,
         rating=rating,
@@ -328,6 +347,182 @@ async def make_product(
     # roll back this fixture row.
     await session.commit()
     return product
+
+
+async def make_coupon(
+    session: AsyncSession,
+    *,
+    code: str = "SAVE10",
+    description: str = "Ten percent off",
+    discount_type: CouponDiscountType = CouponDiscountType.PERCENTAGE,
+    discount_value: Decimal = Decimal("10.00"),
+    min_order_value: Decimal = Decimal("0.00"),
+    max_discount: Decimal = Decimal("0.00"),
+    usage_limit_total: int | None = None,
+    usage_limit_per_customer: int = 1,
+    start_date=None,
+    expiry_date=None,
+    is_active: bool = True,
+    first_order_only: bool = False,
+    applicable_product_ids: list[uuid.UUID] | None = None,
+    applicable_category_ids: list[uuid.UUID] | None = None,
+) -> Coupon:
+    """Insert a coupon directly (commits, so it survives request rollbacks)."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    coupon = Coupon(
+        code=code,
+        description=description,
+        discount_type=discount_type,
+        discount_value=discount_value,
+        min_order_value=min_order_value,
+        max_discount=max_discount,
+        usage_limit_total=usage_limit_total,
+        usage_limit_per_customer=usage_limit_per_customer,
+        start_date=start_date or (now - timedelta(days=1)),
+        expiry_date=expiry_date or (now + timedelta(days=30)),
+        is_active=is_active,
+        first_order_only=first_order_only,
+    )
+    session.add(coupon)
+    await session.flush()
+    for product_id in applicable_product_ids or []:
+        session.add(CouponApplicableProduct(coupon_id=coupon.id, product_id=product_id))
+    for category_id in applicable_category_ids or []:
+        session.add(
+            CouponApplicableCategory(coupon_id=coupon.id, category_id=category_id)
+        )
+    await session.flush()
+    await session.commit()
+    return coupon
+
+
+async def make_newsletter_subscription(
+    session: AsyncSession,
+    *,
+    email: str = "subscriber@example.com",
+    name: str | None = None,
+    source: NewsletterSource = NewsletterSource.WEBSITE,
+    is_subscribed: bool = True,
+) -> NewsletterSubscription:
+    """Insert a newsletter subscription directly (commits)."""
+    subscription = NewsletterSubscription(
+        email=email,
+        name=name,
+        source=source,
+        is_subscribed=is_subscribed,
+    )
+    session.add(subscription)
+    await session.flush()
+    await session.commit()
+    return subscription
+
+
+async def make_testimonial(
+    session: AsyncSession,
+    *,
+    name: str = "Happy Customer",
+    role: str | None = "Regular Customer",
+    content: str = "Absolutely delicious cookies!",
+    rating: int = 5,
+    is_approved: bool = True,
+    is_featured: bool = False,
+    display_order: int = 0,
+    image_url: str | None = None,
+) -> Testimonial:
+    """Insert a testimonial directly (commits)."""
+    testimonial = Testimonial(
+        name=name,
+        role=role,
+        content=content,
+        rating=rating,
+        is_approved=is_approved,
+        is_featured=is_featured,
+        display_order=display_order,
+        image_url=image_url,
+    )
+    session.add(testimonial)
+    await session.flush()
+    await session.commit()
+    return testimonial
+
+
+async def make_purchase_order(
+    session: AsyncSession,
+    user: User,
+    product: Product,
+    *,
+    quantity: int = 1,
+    status: OrderStatus = OrderStatus.DELIVERED,
+) -> Order:
+    """Insert an order containing ``product`` (commits).
+
+    Defaults to delivered so review tests can satisfy verified-buyer
+    enforcement without walking the cart and admin-status endpoints first.
+    """
+    subtotal = product.price * quantity
+    order = Order(
+        user_id=user.id,
+        status=status,
+        payment_method=PaymentMethod.COD,
+        customer_name=user.full_name,
+        customer_email=user.email,
+        customer_phone=user.phone,
+        address_line1="12 MG Road",
+        city="Pune",
+        state="Maharashtra",
+        pincode="411001",
+        country="IN",
+        subtotal=subtotal,
+        delivery_charge=Decimal("0.00"),
+        discount=Decimal("0.00"),
+        total=subtotal,
+    )
+    session.add(order)
+    await session.flush()
+    session.add(
+        OrderItem(
+            order_id=order.id,
+            product_id=product.id,
+            product_name=product.name,
+            unit_price=product.price,
+            quantity=quantity,
+            line_total=subtotal,
+        )
+    )
+    await session.flush()
+    await session.commit()
+    return order
+
+
+async def make_review(
+    session: AsyncSession,
+    product: Product,
+    user: User,
+    *,
+    rating: int = 5,
+    title: str | None = "Delicious",
+    content: str = "Absolutely delicious cookies!",
+    is_approved: bool = False,
+    is_verified_purchase: bool = True,
+    order_id=None,
+) -> ProductReview:
+    """Insert a review directly (commits), bypassing the eligibility check."""
+    review = ProductReview(
+        product_id=product.id,
+        user_id=user.id,
+        order_id=order_id,
+        rating=rating,
+        title=title,
+        content=content,
+        is_approved=is_approved,
+        is_verified_purchase=is_verified_purchase,
+    )
+    session.add(review)
+    await session.flush()
+    await session.commit()
+    return review
 
 
 async def make_banner(
@@ -360,6 +555,46 @@ async def make_banner(
 @pytest_asyncio.fixture
 async def category(session: AsyncSession) -> Category:
     return await make_category(session, name="Soft Chewy", slug="soft-chewy")
+
+
+@pytest_asyncio.fixture
+async def coupon(session: AsyncSession) -> Coupon:
+    """An active, generally-applicable 10% coupon with no usage limits."""
+    return await make_coupon(
+        session,
+        code="SAVE10",
+        discount_type=CouponDiscountType.PERCENTAGE,
+        discount_value=Decimal("10.00"),
+        usage_limit_total=None,
+        usage_limit_per_customer=1,
+    )
+
+
+@pytest_asyncio.fixture
+async def newsletter_subscription(session: AsyncSession) -> NewsletterSubscription:
+    """An active newsletter subscription."""
+    return await make_newsletter_subscription(
+        session,
+        email="subscriber@example.com",
+        name="Subscriber One",
+        source=NewsletterSource.WEBSITE,
+        is_subscribed=True,
+    )
+
+
+@pytest_asyncio.fixture
+async def testimonial(session: AsyncSession) -> Testimonial:
+    """An approved, featured testimonial."""
+    return await make_testimonial(
+        session,
+        name="Happy Customer",
+        role="Regular Customer",
+        content="Absolutely delicious cookies!",
+        rating=5,
+        is_approved=True,
+        is_featured=True,
+        display_order=0,
+    )
 
 
 @pytest_asyncio.fixture

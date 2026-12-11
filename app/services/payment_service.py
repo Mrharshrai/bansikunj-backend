@@ -19,6 +19,7 @@ cancels and releases stock, so the money and the inventory move together.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 import hashlib
 import hmac
 import json
@@ -37,7 +38,7 @@ from ..core.exceptions import (
 )
 from ..core.logging import get_logger
 from ..models.order import CANCELLABLE_STATUSES, Order, OrderStatus, PaymentMethod
-from ..models.payment import Payment, PaymentStatus
+from ..models.payment import Payment, PaymentRefund, PaymentStatus, RefundStatus
 from ..repositories.order_repository import OrderRepository
 from ..repositories.payment_repository import PaymentRepository
 from ..schemas.payment import PaymentVerifyIn, WebhookAck, to_paise
@@ -48,6 +49,7 @@ logger = get_logger(__name__)
 
 PAID_EVENTS = frozenset({"payment.captured", "order.paid"})
 FAILED_EVENTS = frozenset({"payment.failed"})
+REFUND_EVENTS = frozenset({"refund.created", "refund.processed", "refund.failed"})
 
 
 def compute_checkout_signature(
@@ -105,6 +107,19 @@ class PaymentService:
                 "No payment exists for this order", error_code="payment_not_found"
             )
         return payment
+
+    async def admin_detail(
+        self, payment_id: uuid.UUID
+    ) -> tuple[Payment, Order | None, list[PaymentRefund]]:
+        """One payment with its order and the durable refund history."""
+        payment = await self.payments.get_by_id(payment_id)
+        if payment is None:
+            raise NotFoundError(
+                "Payment not found", error_code="payment_not_found"
+            )
+        order = await self.order_repository.get_any_by_id(payment.order_id)
+        refunds = await self.payments.list_refunds(payment.id)
+        return payment, order, refunds
 
     # ---------------------------------------------------------------- create
     async def create_for_order(self, user_id: uuid.UUID, order_id: uuid.UUID) -> Payment:
@@ -288,6 +303,8 @@ class PaymentService:
             )
 
         event = str(payload.get("event") or "")
+        if event in REFUND_EVENTS:
+            return await self._handle_refund_webhook(event, payload)
         payment_entity = (
             payload.get("payload", {}).get("payment", {}).get("entity", {})
             if isinstance(payload.get("payload"), dict)
@@ -375,18 +392,239 @@ class PaymentService:
         logger.info("payment.webhook_ignored", webhook_event=event)
         return WebhookAck(event=event, handled=False, status=payment.status)
 
+    async def _handle_refund_webhook(
+        self, event: str, payload: dict
+    ) -> WebhookAck:
+        """Apply a ``refund.*`` event to the durable refund history.
+
+        Refund payloads need not carry our order id, so they are matched on the
+        provider refund id first and the provider payment id second. A failure
+        never downgrades a refund the provider already processed.
+        """
+        refund_entity = (
+            payload.get("payload", {}).get("refund", {}).get("entity", {})
+            if isinstance(payload.get("payload"), dict)
+            else {}
+        )
+        if not isinstance(refund_entity, dict):
+            refund_entity = {}
+        provider_refund_id = str(refund_entity.get("id") or "")
+        if not provider_refund_id:
+            logger.info(
+                "payment.refund_webhook_unhandled",
+                webhook_event=event,
+                reason="no_refund_id",
+            )
+            return WebhookAck(event=event, handled=False)
+
+        refund = await self.payments.get_refund_by_provider_id(
+            provider_refund_id, for_update=True
+        )
+        if refund is None:
+            return await self._record_webhook_refund(
+                event, refund_entity, provider_refund_id
+            )
+
+        payment = await self.payments.get_by_id(refund.payment_id, for_update=True)
+        if payment is None:  # pragma: no cover - cascades with the payment
+            return WebhookAck(event=event, handled=False)
+
+        failure_reason = self._refund_failure_reason(refund_entity)
+        if event == "refund.failed":
+            if refund.status is RefundStatus.PROCESSED:
+                logger.warning(
+                    "payment.refund_webhook_downgrade_ignored",
+                    payment_id=str(payment.id),
+                    refund_id=provider_refund_id,
+                )
+                return WebhookAck(event=event, handled=False, status=payment.status)
+            refund.status = RefundStatus.FAILED
+            refund.failure_reason = failure_reason
+            refund.processed_at = None
+        else:
+            if refund.status is RefundStatus.FAILED:
+                # A rejected attempt the provider later accepted: apply the
+                # amount that was not counted when the failure was recorded.
+                self._apply_refund_amount(
+                    payment,
+                    refund.amount,
+                    provider_refund_id,
+                    processed_at=datetime.now(timezone.utc),
+                )
+            if event == "refund.processed":
+                refund.status = RefundStatus.PROCESSED
+                refund.processed_at = datetime.now(timezone.utc)
+                if payment.refund_amount >= payment.amount:
+                    payment.status = PaymentStatus.REFUNDED
+            refund.failure_reason = None
+        await self.session.flush()
+        await self._sync_order_payment_status(payment)
+        logger.info(
+            "payment.refund_webhook_updated",
+            webhook_event=event,
+            payment_id=str(payment.id),
+            refund_id=provider_refund_id,
+            status=payment.status,
+        )
+        return WebhookAck(event=event, handled=True, status=payment.status)
+
+    async def _record_webhook_refund(
+        self, event: str, entity: dict, provider_refund_id: str
+    ) -> WebhookAck:
+        provider_payment_id = entity.get("payment_id")
+        if not provider_payment_id:
+            logger.info(
+                "payment.refund_webhook_unhandled",
+                webhook_event=event,
+                reason="no_payment_id",
+            )
+            return WebhookAck(event=event, handled=False)
+        payment = await self.payments.get_by_provider_payment_id(
+            str(provider_payment_id), for_update=True
+        )
+        if payment is None:
+            logger.warning(
+                "payment.refund_webhook_unknown_payment",
+                webhook_event=event,
+                provider_payment_id=str(provider_payment_id),
+            )
+            return WebhookAck(event=event, handled=False)
+        amount = self._refund_amount(entity)
+        if amount is None:
+            return WebhookAck(event=event, handled=False, status=payment.status)
+
+        if event == "refund.failed":
+            status = RefundStatus.FAILED
+        elif event == "refund.created":
+            status = RefundStatus.PENDING
+        else:
+            status = RefundStatus.PROCESSED
+        now = datetime.now(timezone.utc)
+        refund = PaymentRefund(
+            payment_id=payment.id,
+            provider_refund_id=provider_refund_id,
+            amount=amount,
+            status=status,
+            reason="webhook",
+            note=f"Recorded from {event}",
+            failure_reason=(
+                self._refund_failure_reason(entity)
+                if status is RefundStatus.FAILED
+                else None
+            ),
+            processed_at=now if status is RefundStatus.PROCESSED else None,
+        )
+        await self.payments.create_refund(refund)
+        if status is not RefundStatus.FAILED:
+            self._apply_refund_amount(
+                payment, amount, provider_refund_id, processed_at=now
+            )
+            if (
+                status is RefundStatus.PROCESSED
+                and payment.refund_amount >= payment.amount
+            ):
+                payment.status = PaymentStatus.REFUNDED
+        await self.session.flush()
+        await self._sync_order_payment_status(payment)
+        logger.info(
+            "payment.refund_webhook_recorded",
+            webhook_event=event,
+            payment_id=str(payment.id),
+            refund_id=provider_refund_id,
+            amount=str(amount),
+        )
+        return WebhookAck(event=event, handled=True, status=payment.status)
+
     # ---------------------------------------------------------------- refund
     async def refund(
         self, user_id: uuid.UUID, order_id: uuid.UUID
     ) -> tuple[Order, Payment]:
-        """Refund a captured payment, then cancel the order.
+        """Refund the full captured payment and cancel the order."""
+        return await self._refund(
+            order_id,
+            user_id,
+            owner_id=user_id,
+            reason="customer_cancelled",
+            note=None,
+            amount=None,
+            idempotency_key=None,
+        )
 
-        The provider is called before the order is cancelled. If the refund is
-        rejected, the order and stock are left untouched, so we never release
-        stock while keeping the customer's money.
+    async def admin_refund(
+        self,
+        admin_id: uuid.UUID,
+        order_id: uuid.UUID,
+        *,
+        note: str | None = None,
+        amount: Decimal | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[Order, Payment]:
+        """Refund a captured payment (admin).
+
+        ``amount``, when given, is a partial refund in rupees and must not
+        exceed the payment's remaining refundable amount. A partial refund
+        records the gateway refund reference without cancelling the order. When
+        omitted (or equal to the remaining amount) the payment is fully
+        refunded and the order is cancelled.
         """
-        order = await self.order_service.get(user_id, order_id)
-        if order.payment_status is not PaymentStatus.PAID:
+        return await self._refund(
+            order_id,
+            admin_id,
+            owner_id=None,
+            reason="admin_refund",
+            note=note or "Refunded by administrator",
+            amount=amount,
+            idempotency_key=idempotency_key,
+        )
+
+    async def _refund(
+        self,
+        order_id: uuid.UUID,
+        actor_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID | None,
+        reason: str,
+        note: str | None,
+        amount: Decimal | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[Order, Payment]:
+        if owner_id is None:
+            order = await self.order_service.orders.get_any_by_id(
+                order_id, for_update=True
+            )
+        else:
+            order = await self.order_service.orders.get_by_id(
+                owner_id, order_id, for_update=True
+            )
+        if order is None:
+            raise NotFoundError("Order not found", error_code="order_not_found")
+        payment = await self.payments.get_by_order_id(order_id, for_update=True)
+        if payment is None:
+            raise ConflictError(
+                "This order has no captured payment to refund",
+                error_code="payment_not_refundable",
+            )
+        if idempotency_key:
+            existing = await self.payments.get_refund_by_idempotency(
+                payment.id, idempotency_key
+            )
+            if existing is not None:
+                logger.info(
+                    "payment.refund_idempotent_replay",
+                    order_id=str(order.id),
+                    payment_id=str(payment.id),
+                    refund_id=existing.provider_refund_id,
+                    idempotency_key=idempotency_key,
+                )
+                return order, payment
+        if payment.status is PaymentStatus.REFUNDED:
+            if owner_id is None and order.status is OrderStatus.CANCELLED:
+                return order, payment
+            raise ConflictError(
+                "This order has no captured payment to refund",
+                error_code="payment_not_refundable",
+            )
+        if payment.status is not PaymentStatus.PAID:
             raise ConflictError(
                 "This order has no captured payment to refund",
                 error_code="payment_not_refundable",
@@ -397,43 +635,97 @@ class PaymentService:
                 error_code="order_not_cancellable",
                 details={"status": order.status.value},
             )
-
-        await self._lock_order(order.id)
-        # The lock serialises against cancellation; re-read the status so the
-        # refund decision is based on the row as it is now.
-        order = await self.order_service.get(user_id, order_id)
-        payment = await self.payments.get_by_order_id(order.id, for_update=True)
-        if payment is None or payment.status is not PaymentStatus.PAID:
-            raise ConflictError(
-                "This order has no captured payment to refund",
-                error_code="payment_not_refundable",
-            )
         if not payment.provider_payment_id:
             raise ConflictError(
                 "The provider payment id is missing; the refund cannot be issued",
                 error_code="payment_not_refundable",
             )
 
+        refundable = (payment.amount - payment.refund_amount).quantize(
+            Decimal("0.01")
+        )
+        if amount is None:
+            amount_to_refund = refundable
+        else:
+            amount_to_refund = amount.quantize(Decimal("0.01"))
+            if amount_to_refund <= 0:
+                raise ConflictError(
+                    "Refund amount must be positive",
+                    error_code="invalid_refund_amount",
+                )
+            if amount_to_refund > refundable:
+                raise ConflictError(
+                    f"Refund amount exceeds the remaining {refundable}",
+                    error_code="refund_amount_exceeds_remaining",
+                    details={"refundable": str(refundable), "requested": str(amount)},
+                )
+
+        # The gateway is called first and its confirmation is authoritative:
+        # the payment is only marked refunded after a successful provider call.
         result = await self.gateway.refund(
             provider_payment_id=payment.provider_payment_id,
-            amount_paise=to_paise(payment.amount),
-            notes={"order_id": str(order.id), "reason": "customer_cancelled"},
+            amount_paise=to_paise(amount_to_refund),
+            notes={"order_id": str(order.id), "reason": reason},
         )
 
-        payment.status = PaymentStatus.REFUNDED
-        payment.provider_refund_id = str(result.get("id") or "") or None
-        payment.refunded_at = datetime.now(timezone.utc)
-        order.payment_status = PaymentStatus.REFUNDED
+        raw_status = str(result.get("status") or "").lower()
+        refund_status = (
+            RefundStatus.PENDING
+            if raw_status in {"pending", "created"}
+            else RefundStatus.PROCESSED
+        )
+        now = datetime.now(timezone.utc)
+        refund = PaymentRefund(
+            payment_id=payment.id,
+            provider_refund_id=str(result.get("id") or "") or None,
+            amount=amount_to_refund,
+            status=refund_status,
+            reason=reason,
+            note=note,
+            idempotency_key=idempotency_key,
+            actor_id=actor_id,
+            processed_at=now if refund_status is RefundStatus.PROCESSED else None,
+        )
+        await self.payments.create_refund(refund)
+        self._apply_refund_amount(
+            payment,
+            amount_to_refund,
+            refund.provider_refund_id,
+            processed_at=now,
+        )
         await self.session.flush()
 
-        # The refund is recorded, so the ordinary customer cancellation may now
-        # run and return the stock exactly once.
-        cancelled = await self.order_service.cancel(user_id, order.id)
+        fully_refunded = payment.refund_amount >= payment.amount
+        if fully_refunded and refund_status is RefundStatus.PROCESSED:
+            payment.status = PaymentStatus.REFUNDED
+            order.payment_status = PaymentStatus.REFUNDED
+            cancelled = await self.order_service.advance(
+                order,
+                OrderStatus.CANCELLED,
+                changed_by=actor_id,
+                note=note or "Refunded and cancelled",
+            )
+        else:
+            # Partial (or provider-pending) refund: the order stays live and
+            # keeps its payment status; only the refund ledger and cumulative
+            # amount move. Order cancellation waits for the provider to
+            # confirm a full refund.
+            cancelled = order
+            logger.info(
+                "payment.partially_refunded",
+                order_id=str(order.id),
+                payment_id=str(payment.id),
+                refund_id=payment.provider_refund_id,
+                amount=str(amount_to_refund),
+                cumulative=str(payment.refund_amount),
+                reason=reason,
+            )
         logger.info(
             "payment.refunded",
             order_id=str(order.id),
             payment_id=str(payment.id),
             refund_id=payment.provider_refund_id,
+            reason=reason,
         )
         return cancelled, payment
 
@@ -511,6 +803,56 @@ class PaymentService:
         )
         order.payment_status = PaymentStatus.FAILED
         await self.session.flush()
+
+    @staticmethod
+    def _refund_amount(entity: dict) -> Decimal | None:
+        """Razorpay quotes refund amounts in paise; convert without floats."""
+        raw = entity.get("amount")
+        if raw is None:
+            return None
+        try:
+            paise = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if paise <= 0:
+            return None
+        return (Decimal(paise) / Decimal(100)).quantize(Decimal("0.01"))
+
+    @staticmethod
+    def _refund_failure_reason(entity: dict) -> str | None:
+        error = entity.get("error") if isinstance(entity.get("error"), dict) else {}
+        text = error.get("description") or error.get("reason")
+        return str(text)[:255] if text else None
+
+    def _apply_refund_amount(
+        self,
+        payment: Payment,
+        amount: Decimal,
+        provider_refund_id: str | None,
+        *,
+        processed_at: datetime | None,
+    ) -> None:
+        """Add a confirmed refund to the payment without over-refunding it."""
+        remaining = (payment.amount - payment.refund_amount).quantize(
+            Decimal("0.01")
+        )
+        if remaining < 0:
+            remaining = Decimal("0.00")
+        applied = amount if amount <= remaining else remaining
+        payment.refund_amount = (payment.refund_amount + applied).quantize(
+            Decimal("0.01")
+        )
+        if provider_refund_id:
+            payment.provider_refund_id = provider_refund_id
+        payment.refunded_at = processed_at or datetime.now(timezone.utc)
+
+    async def _sync_order_payment_status(self, payment: Payment) -> None:
+        if payment.status is not PaymentStatus.REFUNDED:
+            return
+        order = await self.order_repository.get_any_by_id(payment.order_id)
+        if order is not None and order.payment_status is not PaymentStatus.REFUNDED:
+            order.payment_status = PaymentStatus.REFUNDED
+            await self.session.flush()
 
     @staticmethod
     def _set_failed_attempt_open(payment: Payment) -> None:

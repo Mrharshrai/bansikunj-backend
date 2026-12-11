@@ -6,8 +6,9 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from ..core.permissions import Permission, permissions_for_role
 from ..models.user import Role
 
 PASSWORD_MIN_LENGTH = 8
@@ -88,7 +89,14 @@ class UserSummary(BaseModel):
     email: EmailStr
     full_name: str
     role: Role
+    permissions: list[Permission] = Field(default_factory=list)
     is_email_verified: bool
+
+    @model_validator(mode="after")
+    def _populate_permissions(self) -> UserSummary:
+        if not self.permissions:
+            self.permissions = permissions_for_role(self.role)
+        return self
 
 
 class TokenBundle(BaseModel):

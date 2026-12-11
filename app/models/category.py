@@ -39,6 +39,7 @@ class Category(Base):
         CheckConstraint("char_length(slug) > 0", name="slug_not_empty"),
         CheckConstraint("display_order >= 0", name="display_order_non_negative"),
         Index("ix_categories_is_active", "is_active"),
+        Index("ix_categories_is_featured", "is_featured"),
         Index("ix_categories_display_order", "display_order"),
     )
 
@@ -53,6 +54,9 @@ class Category(Base):
 
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="true"
+    )
+    is_featured: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
     )
     display_order: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"

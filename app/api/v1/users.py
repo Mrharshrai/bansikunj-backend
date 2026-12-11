@@ -1,15 +1,23 @@
 """Current-user profile endpoints. Every route is scoped to the caller."""
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
-from ...core.dependencies import AuthServiceDep, CurrentUser, DbSessionDep
+from ...core.dependencies import (
+    AdminContext,
+    AuthServiceDep,
+    CurrentUser,
+    DbSessionDep,
+    admin_context,
+)
 from ...core.envelope import SuccessEnvelope
 from ...core.logging import get_logger
+from ...core.permissions import Permission
 from ...schemas.auth import MessageResponse
-from ...schemas.user import PasswordChangeRequest, UserOut, UserProfileUpdate
+from ...schemas.user import PasswordChangeRequest, UserOut, UserProfileUpdate, UserRoleUpdate
 from ...services.user_service import UserService
 
 logger = get_logger(__name__)
@@ -23,6 +31,7 @@ def get_user_service(session: DbSessionDep) -> UserService:
 
 
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
+StaffWriteDep = Annotated[AdminContext, Depends(admin_context(Permission.STAFF_MANAGE))]
 
 
 @router.get(
@@ -81,4 +90,30 @@ async def change_password(
     message = "Password changed successfully"
     return SuccessEnvelope[MessageResponse](
         message=message, data=MessageResponse(message=message)
+    )
+
+
+@router.patch(
+    "/{user_id}/role",
+    response_model=SuccessEnvelope[UserOut],
+    summary="Change a user's role",
+)
+async def change_user_role(
+    user_id: uuid.UUID,
+    payload: UserRoleUpdate,
+    actor: StaffWriteDep,
+    service: UserServiceDep,
+) -> SuccessEnvelope[UserOut]:
+    """Administrator-only role assignment, recorded in the audit trail."""
+    target = await service.get_user(user_id)
+    updated = await service.change_role(target, payload.role)
+    await actor.record(
+        "user.role_changed",
+        "user",
+        str(user_id),
+        {"role": payload.role.value, "email": updated.email},
+    )
+    return SuccessEnvelope[UserOut](
+        message="User role updated successfully",
+        data=UserOut.model_validate(updated, from_attributes=True),
     )

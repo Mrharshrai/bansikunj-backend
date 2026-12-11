@@ -188,7 +188,7 @@ class TestCreate:
         assert response.status_code == 403
         body = response.json()
         assert body["error_code"] == "insufficient_role"
-        assert body["details"] == {"required_roles": ["admin"]}
+        assert body["details"]["required_permissions"] == ["offers:manage"]
 
     @pytest.mark.parametrize(
         "overrides",

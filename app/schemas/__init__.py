@@ -32,6 +32,32 @@ from .category import (
     CategoryOut,
     CategoryUpdate,
 )
+from .customer import (
+    CustomerAddressOut,
+    CustomerOrderOut,
+    CustomerOut,
+    CustomerPage,
+    CustomerStatusUpdate,
+)
+from .coupon import (
+    CouponCode,
+    CouponCreate,
+    CouponOut,
+    CouponPage,
+    CouponUpdate,
+    CouponUsageOut,
+    CouponUsagePage,
+    CouponValidateOut,
+)
+from .newsletter import (
+    NewsletterCreate,
+    NewsletterOut,
+    NewsletterPage,
+    NewsletterSubscribeIn,
+    NewsletterSubscribeOut,
+    NewsletterUnsubscribeIn,
+    NewsletterUpdate,
+)
 from .order import (
     OrderCreate,
     OrderItemIn,
@@ -47,6 +73,12 @@ from .product import (
     ProductPage,
     ProductUpdate,
     SortOption,
+)
+from .testimonial import (
+    TestimonialCreate,
+    TestimonialOut,
+    TestimonialPage,
+    TestimonialUpdate,
 )
 from .user import UserOut, UserProfileUpdate, UserRoleUpdate
 
@@ -65,10 +97,30 @@ __all__ = [
     "CategoryCreate",
     "CategoryOut",
     "CategoryUpdate",
+    "CouponCode",
+    "CouponCreate",
+    "CouponOut",
+    "CouponPage",
+    "CouponUpdate",
+    "CouponUsageOut",
+    "CouponUsagePage",
+    "CouponValidateOut",
+    "CustomerAddressOut",
+    "CustomerOrderOut",
+    "CustomerOut",
+    "CustomerPage",
+    "CustomerStatusUpdate",
     "EmailVerificationRequest",
     "ForgotPasswordRequest",
     "LoginRequest",
     "MessageResponse",
+    "NewsletterCreate",
+    "NewsletterOut",
+    "NewsletterPage",
+    "NewsletterSubscribeIn",
+    "NewsletterSubscribeOut",
+    "NewsletterUnsubscribeIn",
+    "NewsletterUpdate",
     "OrderCreate",
     "OrderItemIn",
     "OrderItemOut",
@@ -85,6 +137,10 @@ __all__ = [
     "ShippingAddressIn",
     "ShippingAddressOut",
     "SortOption",
+    "TestimonialCreate",
+    "TestimonialOut",
+    "TestimonialPage",
+    "TestimonialUpdate",
     "TokenBundle",
     "UserOut",
     "UserProfileUpdate",

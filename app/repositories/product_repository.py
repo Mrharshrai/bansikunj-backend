@@ -17,6 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from ..models.category import Category
 from ..models.product import Product
+from ..models.product_image import ProductImage
 
 #: Whitelist of ``sort`` query values to ORDER BY clauses. The first clause is
 #: the primary key; the rest are tie-breakers so paging is deterministic.
@@ -26,6 +27,8 @@ _SORT_CLAUSES: dict[str, tuple] = {
     "price-desc": (Product.price.desc(), Product.created_at.desc()),
     "rating": (Product.rating.desc().nullslast(), Product.review_count.desc(), Product.created_at.desc()),
     "newest": (Product.created_at.desc(),),
+    # Admin shelf order: explicit rank first, name breaks ties so paging is stable.
+    "manual": (Product.display_order.asc(), Product.name.asc(), Product.created_at.desc()),
 }
 
 #: Escapes LIKE metacharacters so a search for "50%" is a literal search.
@@ -51,6 +54,7 @@ class ProductFilter:
     min_price: Decimal | None = None
     max_price: Decimal | None = None
     is_best_seller: bool | None = None
+    is_featured: bool | None = None
     in_stock: bool | None = None
     include_inactive: bool = False
 
@@ -70,8 +74,13 @@ class ProductRepository:
     async def get_by_id(self, product_id: uuid.UUID | str) -> Product | None:
         result = await self.session.execute(
             select(Product)
-            .options(selectinload(Product.category))
+            .options(selectinload(Product.category), selectinload(Product.images))
             .where(Product.id == self._as_uuid(product_id))
+            # A product may already be in the identity map from an earlier
+            # operation in the same session (e.g. an image upload). Refresh it so
+            # the gallery it reports is current rather than the snapshot loaded
+            # when the row was first seen.
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -80,11 +89,12 @@ class ProductRepository:
     ) -> Product | None:
         result = await self.session.execute(
             select(Product)
-            .options(selectinload(Product.category))
+            .options(selectinload(Product.category), selectinload(Product.images))
             .where(
                 Product.slug == slug.strip().lower(),
                 *([] if include_inactive else (Product.is_active.is_(True),)),
             )
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -149,11 +159,12 @@ class ProductRepository:
         order_by = _SORT_CLAUSES.get(sort, _SORT_CLAUSES["popular"])
         result = await self.session.execute(
             select(Product)
-            .options(selectinload(Product.category))
+            .options(selectinload(Product.category), selectinload(Product.images))
             .where(*conditions)
             .order_by(*order_by)
             .limit(limit)
             .offset(offset)
+            .execution_options(populate_existing=True)
         )
         return list(result.scalars().unique().all()), total
 
@@ -173,6 +184,32 @@ class ProductRepository:
         if exclude_id is not None:
             query = query.where(Product.id != exclude_id)
         return (await self.session.execute(query.limit(1))).first() is not None
+
+    async def sku_exists(self, sku: str, *, exclude_id: uuid.UUID | None = None) -> bool:
+        """Case-insensitive because SKUs are normalised to upper-case on input."""
+        query = select(Product.id).where(func.upper(Product.sku) == sku.strip().upper())
+        if exclude_id is not None:
+            query = query.where(Product.id != exclude_id)
+        return (await self.session.execute(query.limit(1))).first() is not None
+
+    async def get_image(
+        self, product_id: uuid.UUID, image_id: uuid.UUID | str
+    ) -> "ProductImage | None":  # noqa: F821
+        result = await self.session.execute(
+            select(ProductImage).where(  # noqa: F821
+                ProductImage.id == self._as_uuid(image_id),  # noqa: F821
+                ProductImage.product_id == product_id,  # noqa: F821
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def list_images(self, product_id: uuid.UUID) -> list["ProductImage"]:  # noqa: F821
+        result = await self.session.execute(
+            select(ProductImage)  # noqa: F821
+            .where(ProductImage.product_id == product_id)  # noqa: F821
+            .order_by(ProductImage.display_order.asc(), ProductImage.created_at.asc())  # noqa: F821
+        )
+        return list(result.scalars().all())
 
     async def count_in_category(self, category_id: uuid.UUID | str) -> int:
         result = await self.session.execute(
@@ -300,6 +337,7 @@ class ProductRepository:
                 or_(
                     Product.name.ilike(pattern, escape=_LIKE_ESCAPE),
                     Product.description.ilike(pattern, escape=_LIKE_ESCAPE),
+                    Product.sku.ilike(pattern, escape=_LIKE_ESCAPE),
                     func.array_to_string(Product.tags, " ").ilike(
                         pattern, escape=_LIKE_ESCAPE
                     ),
@@ -321,6 +359,8 @@ class ProductRepository:
             conditions.append(Product.price <= filters.max_price)
         if filters.is_best_seller is not None:
             conditions.append(Product.is_best_seller.is_(filters.is_best_seller))
+        if filters.is_featured is not None:
+            conditions.append(Product.is_featured.is_(filters.is_featured))
         if filters.in_stock is not None:
             conditions.append(
                 Product.stock_quantity > 0

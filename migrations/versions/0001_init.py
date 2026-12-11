@@ -25,7 +25,13 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     user_role = postgresql.ENUM(
         "customer",
+        "super_admin",
         "admin",
+        "manager",
+        "order_manager",
+        "inventory_manager",
+        "product_manager",
+        "content_manager",
         "staff",
         "delivery_agent",
         name="user_role",
@@ -68,7 +74,8 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("char_length(email) > 2", name="ck_users_email_min_length"),
         sa.CheckConstraint(
-            "role IN ('customer', 'admin', 'staff', 'delivery_agent')",
+            "role IN ('customer', 'super_admin', 'admin', 'manager', 'order_manager', "
+            "'inventory_manager', 'product_manager', 'content_manager', 'staff', 'delivery_agent')",
             name="ck_users_valid_role",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_users"),

@@ -5,8 +5,9 @@ import re
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
+from ..core.permissions import Permission, permissions_for_role
 from ..models.user import Role
 
 
@@ -24,10 +25,17 @@ class UserOut(BaseModel):
     full_name: str
     phone: str | None = None
     role: Role
+    permissions: list[Permission] = Field(default_factory=list)
     is_active: bool
     is_email_verified: bool
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def _populate_permissions(self) -> UserOut:
+        if not self.permissions:
+            self.permissions = permissions_for_role(self.role)
+        return self
 
 
 class UserProfileUpdate(BaseModel):

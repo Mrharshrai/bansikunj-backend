@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.category import Category
+from app.models.inventory_movement import InventoryMovement
 from app.models.product import Product
 from app.repositories.product_repository import ProductRepository
 from app.schemas.product import StockAdjustment
@@ -59,6 +60,13 @@ async def live_product(engine):
         yield product_id
     finally:
         async with AsyncSession(bind=engine) as session:
+            # The ledger deliberately RESTRICTs product deletion, so cleanup
+            # removes the rows these committed adjustments created first.
+            await session.execute(
+                delete(InventoryMovement).where(
+                    InventoryMovement.product_id == product_id
+                )
+            )
             await session.execute(delete(Product).where(Product.id == product_id))
             await session.execute(delete(Category).where(Category.id == category_id))
             await session.commit()

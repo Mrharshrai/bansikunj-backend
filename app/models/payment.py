@@ -62,6 +62,22 @@ payment_status_enum = SAEnum(
 )
 
 
+class RefundStatus(StrEnum):
+    """Lifecycle of one provider refund attempt."""
+
+    PENDING = "pending"
+    PROCESSED = "processed"
+    FAILED = "failed"
+
+
+refund_status_enum = SAEnum(
+    RefundStatus,
+    name="refund_status",
+    values_callable=lambda enum_cls: [member.value for member in enum_cls],
+    native_enum=True,
+)
+
+
 class Payment(Base):
     """One Razorpay payment attempt for one order.
 
@@ -85,6 +101,9 @@ class Payment(Base):
         ),
         CheckConstraint("amount > 0", name="amount_positive"),
         CheckConstraint("char_length(currency) = 3", name="currency_is_three_letters"),
+        CheckConstraint(
+            "refund_amount >= 0", name="refund_amount_non_negative"
+        ),
         Index("ix_payments_status", "status"),
     )
 
@@ -138,6 +157,12 @@ class Payment(Base):
     refunded_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    #: Cumulative amount refunded against this payment. Zero until the first
+    #: refund; tracks partial refunds so the same payment is never refunded
+    #: more than its captured amount.
+    refund_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -156,4 +181,86 @@ class Payment(Base):
         )
 
 
-__all__ = ["Payment", "PaymentStatus", "payment_status_enum"]
+class PaymentRefund(Base):
+    """One refund attempt against a payment.
+
+    A payment can be partially refunded more than once, so ``payments`` only
+    keeps the latest provider refund id and a cumulative amount; this table is
+    the durable history. ``provider_refund_id`` is unique so a replayed webhook
+    cannot create a second row, and ``(payment_id, idempotency_key)`` makes an
+    administrator's retried request a no-op instead of a second transfer.
+    """
+
+    __mapper_args__ = {"eager_defaults": True}
+
+    __tablename__ = "payment_refunds"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider_refund_id",
+            name="uq_payment_refunds_provider_refund_id",
+        ),
+        UniqueConstraint(
+            "payment_id",
+            "idempotency_key",
+            name="uq_payment_refunds_payment_idempotency_key",
+        ),
+        CheckConstraint("amount > 0", name="amount_positive"),
+        Index("ix_payment_refunds_payment_id", "payment_id"),
+        Index("ix_payment_refunds_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("payments.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    provider_refund_id: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    status: Mapped[RefundStatus] = mapped_column(
+        refund_status_enum,
+        nullable=False,
+        default=RefundStatus.PENDING,
+        server_default=RefundStatus.PENDING.value,
+    )
+    reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<PaymentRefund id={self.id} payment_id={self.payment_id} "
+            f"status={self.status} amount={self.amount}>"
+        )
+
+
+__all__ = [
+    "Payment",
+    "PaymentRefund",
+    "PaymentStatus",
+    "RefundStatus",
+    "payment_status_enum",
+    "refund_status_enum",
+]

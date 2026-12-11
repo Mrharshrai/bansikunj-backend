@@ -43,6 +43,7 @@ from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..core.database import Base
+from .coupon import Coupon
 from .payment import PaymentStatus, payment_status_enum
 
 
@@ -96,8 +97,10 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
     OrderStatus.PENDING: frozenset(
         {OrderStatus.CONFIRMED, OrderStatus.CANCELLED}
     ),
+    # ``DELIVERED`` is reachable directly from ``CONFIRMED`` as well: the
+    # customer can confirm receipt even when the courier step was not recorded.
     OrderStatus.CONFIRMED: frozenset(
-        {OrderStatus.SHIPPED, OrderStatus.CANCELLED}
+        {OrderStatus.SHIPPED, OrderStatus.DELIVERED, OrderStatus.CANCELLED}
     ),
     OrderStatus.SHIPPED: frozenset(
         {OrderStatus.DELIVERED, OrderStatus.CANCELLED}
@@ -151,6 +154,8 @@ class Order(Base):
         Index("ix_orders_user_created_at", "user_id", "created_at"),
         # Phase 8 filters the admin order list by status.
         Index("ix_orders_status", "status"),
+        # Look up all orders that redeemed a given coupon.
+        Index("ix_orders_coupon_id", "coupon_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -207,6 +212,13 @@ class Order(Base):
     discount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), nullable=False, default=Decimal("0.00"), server_default="0.00"
     )
+    #: Snapshot of the coupon redeemed on this order (nullable when none).
+    coupon_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("coupons.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    coupon_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
     total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
 
     cancelled_at: Mapped[datetime | None] = mapped_column(
@@ -234,6 +246,9 @@ class Order(Base):
     )
     status_history: Mapped[list["OrderStatusHistory"]] = relationship(  # noqa: F821
         back_populates="order", cascade="all, delete-orphan", lazy="selectin"
+    )
+    coupon: Mapped["Coupon | None"] = relationship(  # noqa: F821
+        back_populates="orders", lazy="selectin"
     )
 
     # ------------------------------------------------------------------ views

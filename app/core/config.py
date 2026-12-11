@@ -142,12 +142,22 @@ class Settings(BaseSettings):
     SMTP_USE_TLS: bool = True
     SMTP_USE_SSL: bool = False
 
-    # --------------------------------------------------------- cloudinary
-    # TODO Phase 3+: object storage for product imagery.
+    # ---------------------------------------------------------- media
+    # Product/category imagery. With all three Cloudinary values set the app
+    # uploads to Cloudinary (production object storage); otherwise it writes to
+    # ``UPLOAD_DIR`` and serves it under ``UPLOAD_URL_PREFIX`` so local dev needs
+    # no third-party account.
     CLOUDINARY_CLOUD_NAME: str | None = None
     CLOUDINARY_API_KEY: SecretStr | None = None
     CLOUDINARY_API_SECRET: SecretStr | None = None
     CLOUDINARY_FOLDER: str = "bansikunj"
+
+    UPLOAD_DIR: str = "uploads"
+    UPLOAD_URL_PREFIX: str = "/media"
+    MAX_IMAGE_BYTES: int = Field(default=5 * 1024 * 1024, ge=1)
+    #: Longest edge the client is asked to stay under; enforced client-side, not
+    #: server-side, so the server never decodes an image to check its size.
+    IMAGE_MAX_DIMENSION: int = Field(default=2000, ge=1)
 
     # -------------------------------------------------------------- redis
     # TODO Phase 9: rate limiting and caching.

@@ -715,6 +715,109 @@ class TestCancel:
         assert response.status_code == 404
 
 
+class TestConfirmDelivery:
+    async def _place(self, client, headers, product_id, quantity=1):
+        response = await client.post(
+            ORDERS,
+            json=order_body(
+                items=[{"product_id": product_id, "quantity": quantity}]
+            ),
+            headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        return data(response)["id"]
+
+    @pytest.mark.parametrize("fulfilment", ["confirmed", "shipped"])
+    async def test_confirming_receipt_unlocks_reviews(
+        self, client: AsyncClient, session: AsyncSession, customer, fulfilment: str
+    ):
+        headers = await auth_header_for(client, customer)
+        customer_id = customer.id
+        product = await seed_product(session, stock_quantity=10)
+        product_id = str(product.id)
+        order_id = await self._place(client, headers, product_id, 2)
+
+        order = await order_rows(session, uuid.UUID(order_id))
+        targets = [OrderStatus.CONFIRMED]
+        if fulfilment == "shipped":
+            targets.append(OrderStatus.SHIPPED)
+        await advance(session, order, *targets)
+
+        response = await client.post(
+            f"{ORDERS}/{order_id}/receive", headers=headers
+        )
+        assert response.status_code == 200, response.text
+        body = data(response)
+        assert body["status"] == "delivered"
+        assert body["delivered_at"] is not None
+
+        history = await history_rows(session, uuid.UUID(order_id))
+        assert history[-1].to_status is OrderStatus.DELIVERED
+        assert history[-1].changed_by_id == customer_id
+
+        reviews = data(
+            await client.get(
+                f"/api/v1/products/{product_id}/reviews", headers=headers
+            )
+        )
+        assert reviews["can_review"] is True
+        assert reviews["my_review"] is None
+
+    async def test_confirming_twice_is_idempotent(
+        self, client: AsyncClient, session: AsyncSession, customer
+    ):
+        headers = await auth_header_for(client, customer)
+        product = await seed_product(session)
+        order_id = await self._place(client, headers, str(product.id))
+        order = await order_rows(session, uuid.UUID(order_id))
+        await advance(
+            session, order, OrderStatus.CONFIRMED, OrderStatus.SHIPPED
+        )
+
+        for _ in range(2):
+            response = await client.post(
+                f"{ORDERS}/{order_id}/receive", headers=headers
+            )
+            assert response.status_code == 200, response.text
+            assert data(response)["status"] == "delivered"
+
+        history = await history_rows(session, uuid.UUID(order_id))
+        assert [entry.to_status for entry in history].count(
+            OrderStatus.DELIVERED
+        ) == 1
+
+    async def test_cannot_confirm_before_fulfilment(
+        self, client: AsyncClient, session: AsyncSession, customer
+    ):
+        headers = await auth_header_for(client, customer)
+        product = await seed_product(session)
+        order_id = await self._place(client, headers, str(product.id))
+
+        response = await client.post(
+            f"{ORDERS}/{order_id}/receive", headers=headers
+        )
+        assert response.status_code == 409
+        assert response.json()["error_code"] == "invalid_status_transition"
+
+    async def test_cannot_confirm_another_customers_order(
+        self,
+        client: AsyncClient,
+        session: AsyncSession,
+        customer,
+        other_customer,
+    ):
+        headers = await auth_header_for(client, customer)
+        product = await seed_product(session)
+        order_id = await self._place(client, headers, str(product.id))
+
+        other_headers = await auth_header_for(client, other_customer)
+        response = await client.post(
+            f"{ORDERS}/{order_id}/receive", headers=other_headers
+        )
+        assert response.status_code == 404
+        assert response.json()["error_code"] == "order_not_found"
+
+
 class TestStatusMachineThroughTheApi:
     async def test_the_transition_table_is_enforced_by_the_service(
         self, client: AsyncClient, session: AsyncSession, customer_headers
